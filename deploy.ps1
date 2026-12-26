@@ -2,7 +2,8 @@ param(
     [string]$DeployTo = "",
     [switch]$Launch,
     [switch]$SkipTests,
-    [switch]$Offline
+    [switch]$Offline,
+    [switch]$Push
 )
 
 $ErrorActionPreference = "Stop"
@@ -69,6 +70,12 @@ if ($DeployTo -ne "") {
 } else {
     Write-Host "No -DeployTo folder specified; binary is ready in $StageDir" -ForegroundColor Green
     $LaunchTarget = Join-Path $StageDir "glass-clean.exe"
+}
+
+if ($Push) {
+    Write-Host "`nPushing main and tags to origin..." -ForegroundColor Yellow
+    git -C $Root push -u origin main --tags
+    if ($LASTEXITCODE -ne 0) { throw "git push failed with exit code $LASTEXITCODE" }
 }
 
 if ($Launch) {

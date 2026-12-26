@@ -4,6 +4,13 @@ use std::path::{Path, PathBuf};
 
 pub const CONFIG_FILE_NAME: &str = "glass-clean.config.json";
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub enum GlassTheme {
+    WhiteGlass,
+    #[default]
+    BlackGlass,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AppConfig {
     /// Optional user-selected default folder. If None, uses the folder where the executable is kept.
@@ -12,6 +19,9 @@ pub struct AppConfig {
     pub group_by_extension_subfolder: bool,
     /// Also move existing extension/other folders into their parent category or Folders\.
     pub organize_subfolders: bool,
+    /// Selected UI glass theme (WhiteGlass or BlackGlass).
+    #[serde(default)]
+    pub theme: GlassTheme,
 }
 
 impl Default for AppConfig {
@@ -20,6 +30,7 @@ impl Default for AppConfig {
             default_folder: None,
             group_by_extension_subfolder: true,
             organize_subfolders: true,
+            theme: GlassTheme::WhiteGlass,
         }
     }
 }
