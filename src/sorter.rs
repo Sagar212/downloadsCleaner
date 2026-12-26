@@ -1,4 +1,5 @@
 use crate::config::AppConfig;
+use crate::win_fs::for_each_dir_entry;
 use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -114,42 +115,25 @@ pub fn category_for_extension(ext: &str) -> Option<&'static str> {
     }
 }
 
-#[inline]
-pub fn fast_entry_size(entry: &fs::DirEntry) -> u64 {
-    #[cfg(windows)]
-    {
-        use std::os::windows::fs::MetadataExt;
-        entry.metadata().map(|m| m.file_size()).unwrap_or(0)
-    }
-    #[cfg(not(windows))]
-    {
-        entry.metadata().map(|m| m.len()).unwrap_or(0)
-    }
-}
-
 pub fn scan_directory(
     target_dir: &Path,
     group_by_extension_subfolder: bool,
     organize_subfolders: bool,
 ) -> Result<ScanReport, String> {
-    let entries = fs::read_dir(target_dir)
-        .map_err(|e| format!("Cannot read directory {}: {e}", target_dir.display()))?;
-
     let mut report = ScanReport::default();
 
-    for entry in entries.flatten() {
-        let path = entry.path();
-        let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
-            continue;
+    for_each_dir_entry(target_dir, |entry| {
+        if entry.is_reparse_point {
+            return;
+        }
+        let Some(name) = entry.name.to_str() else {
+            return;
         };
+        let path = target_dir.join(&entry.name);
 
-        let Ok(ft) = entry.file_type() else {
-            continue;
-        };
-
-        if ft.is_dir() {
+        if entry.is_dir {
             if !organize_subfolders || is_parent_category(name) {
-                continue;
+                return;
             }
             let parent_cat = if name.eq_ignore_ascii_case("NoExtension") {
                 "Others"
@@ -171,12 +155,12 @@ pub fn scan_directory(
                 is_dir: true,
                 size_bytes: 0,
             });
-        } else if ft.is_file() {
+        } else {
             if AppConfig::is_protected_file(&path) {
-                continue;
+                return;
             }
 
-            let size_bytes = fast_entry_size(&entry);
+            let size_bytes = entry.size_bytes;
             let ext = path
                 .extension()
                 .and_then(|e| e.to_str())
@@ -213,7 +197,8 @@ pub fn scan_directory(
                 size_bytes,
             });
         }
-    }
+    })
+    .map_err(|e| format!("Cannot read directory {}: {e}", target_dir.display()))?;
 
     report.moves.sort_by(|a, b| a.from.cmp(&b.from));
     Ok(report)

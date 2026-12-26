@@ -1,17 +1,20 @@
 # BeeCleaner
 
-Minimal, high-speed Windows folder sorter, deep cleaner, and multi-drive video space analyzer written in pure Rust.
+High-speed Windows 11 Fluent Material folder sorter, BLAKE3 deep cleaner, and multi-drive storage & video analyzer written in pure Rust.
 
-## Features
-- **Minimal Black Glass & White Glass UI**: Neutral smoked obsidian glass and frosted daylight glass synced with Windows 11 DWM Acrylic, toggled via a minimal **Sun / Crescent Moon** symbol (no cluttered labels).
-- **Smart Folder Sorter (`Sort`)**: Auto-picks the directory where `BeeCleaner.exe` is kept (or your pinned default folder), sorts files & subfolders into clean parent categories, and supports 1-click **Undo**.
-- **Sorted Category Size Analyzer (`Sizes`)**: Multi-threaded recursive size calculation of all sorted category folders (`Videos`, `Archives`, `Images`, `Documents`, etc.) with proportional usage bars and 1-click Explorer open.
-- **Deep Folder Cleaner (`Clean`)** *(inspired by open-source Rust tools Czkawka & dua-cli)*:
-  - **3-Stage Exact Duplicate Finder**: Instant size grouping → 8 KB head/tail fast fingerprint → 128-bit streaming content hash; safely removes duplicate copies while preserving originals.
-  - **Temp & Junk Cleaner**: Sweeps `.tmp`, `.crdownload`, `.part`, `.bak`, `Thumbs.db`, `.DS_Store`, and broken 0-byte files.
-  - **Empty Folder Sweeper** & **Top 50 Space Hogs (Largest Files)**.
-- **On-Demand Disk Video Locator (`Videos`)**: Lock-free multi-threaded drive scanner using Win32 directory-entry metadata (`0` extra file-open syscalls) to calculate where video files are stored and total video sizes per drive and per folder on demand.
-- **Auto-Version Bump, Custom Icon & Authenticode Signing**: `deploy.ps1` auto-increments the semantic version in `Cargo.toml`, embeds the custom multi-DPI **BeeCleaner** `.ico` & Windows PE `VERSIONINFO` via `build.rs`, signs `BeeCleaner.exe` with an Authenticode certificate, and packages a release `.zip`.
+## Architecture & Visual Design
+- **4-Layer Windows 11 Fluent Material UI**:
+  - **Mica (`DWMSBT_MAINWINDOW`)**: Native Windows 11 DWM Mica window backdrop & dark/light caption sync.
+  - **Acrylic**: Left navigation sidebar, target directory command bar, and live scan telemetry overlays.
+  - **Frosted Glass**: `12px` rounded Dashboard KPI cards, drive meters, and Quick Action cards with `170ms` contextual hover transitions.
+  - **Solid Surface**: High-contrast controls and `O(visible_rows)` virtualized compact data tables.
+  - **Typography & Theme**: Windows 11 `Segoe UI Variable` (`SegUIVar.ttf`) + `Consolas`, disciplined Honey Gold (`#F59E0B`) accent, and a minimal icon-only **Sun / Crescent Moon** toggle.
+- **Dashboard (`SYSTEM OVERVIEW`)**: Aggregated system storage, potential cleanup metrics, per-drive NTFS/ReFS usage meters, and Quick Action launchers.
+- **Zero-Blocking Rust Engine**:
+  - **Win32 `FindFirstFileExW`**: `FindExInfoBasic` + `FIND_FIRST_EX_LARGE_FETCH` kernel directory enumeration with zero extra per-file `stat` syscalls and automatic `\\?\` long-path support.
+  - **3-Stage Parallel `BLAKE3` Duplicate Engine**: Exact size bucketing → parallel 8 KB head+tail `BLAKE3` pre-filter → parallel streaming 256-bit `BLAKE3` Merkle-tree verification across all CPU cores.
+  - **100% Asynchronous Channels & Atomic Cancellation**: Zero filesystem operations on the UI thread.
+- **Auto-Version Bump, Custom Icon & Authenticode Signing**: `deploy.ps1` increments the release version, embeds the multi-DPI `.ico` & PE `VERSIONINFO`, signs `BeeCleaner.exe` with SHA-256 Authenticode, and packages a release `.zip`.
 
 ## Build, Sign & Deploy
 ```powershell

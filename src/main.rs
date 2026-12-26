@@ -1,11 +1,13 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod app;
+mod blake3;
 mod config;
 mod glass;
 mod scanner;
 mod sorter;
 mod theme;
+mod win_fs;
 
 use app::BeeCleanerApp;
 use eframe::egui;
@@ -24,8 +26,8 @@ fn main() -> eframe::Result<()> {
         viewport: egui::ViewportBuilder::default()
             .with_title("BeeCleaner")
             .with_icon(Arc::new(icon))
-            .with_inner_size([760.0, 620.0])
-            .with_min_inner_size([600.0, 480.0])
+            .with_inner_size([960.0, 660.0])
+            .with_min_inner_size([760.0, 520.0])
             .with_transparent(true),
         ..Default::default()
     };

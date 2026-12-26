@@ -7,8 +7,10 @@ const LEGACY_CONFIG_FILE_NAME: &str = "glass-clean.config.json";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 pub enum GlassTheme {
+    #[serde(alias = "Light", alias = "FluentLight")]
     WhiteGlass,
     #[default]
+    #[serde(alias = "Dark", alias = "FluentDark")]
     BlackGlass,
 }
 

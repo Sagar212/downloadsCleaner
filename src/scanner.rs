@@ -1,16 +1,83 @@
+use crate::blake3::{full_file_blake3, partial_file_blake3, OUT_LEN};
 use crate::config::AppConfig;
-use crate::sorter::{fast_entry_size, is_video_extension, PARENT_CATEGORIES};
+use crate::sorter::{is_parent_category, is_video_extension};
+use crate::win_fs::for_each_dir_entry;
 use std::collections::HashMap;
-use std::fs::{self, File};
-use std::io::{Read, Seek, SeekFrom};
+use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::Instant;
 
+pub use crate::win_fs::{enumerate_system_drives, DriveInfo};
+
 // ─────────────────────────────────────────────────────────────────────────────
-// 1. SORTED CATEGORY FOLDER SIZE CALCULATOR (Multi-threaded)
+// SHARED ATOMIC TELEMETRY & CANCELLATION TOKEN
+// ─────────────────────────────────────────────────────────────────────────────
+
+pub const STAGE_ENUMERATING: usize = 0;
+pub const STAGE_BLAKE3_PREFILTER: usize = 1;
+pub const STAGE_BLAKE3_FULL: usize = 2;
+pub const STAGE_AGGREGATING: usize = 3;
+
+pub struct LiveScanProgress {
+    pub scanned_files: AtomicU64,
+    pub scanned_bytes: AtomicU64,
+    pub matched_items: AtomicU64,
+    pub matched_bytes: AtomicU64,
+    pub stage: AtomicUsize,
+    pub cancel: AtomicBool,
+    pub started_at: Instant,
+}
+
+impl Default for LiveScanProgress {
+    fn default() -> Self {
+        Self {
+            scanned_files: AtomicU64::new(0),
+            scanned_bytes: AtomicU64::new(0),
+            matched_items: AtomicU64::new(0),
+            matched_bytes: AtomicU64::new(0),
+            stage: AtomicUsize::new(STAGE_ENUMERATING),
+            cancel: AtomicBool::new(false),
+            started_at: Instant::now(),
+        }
+    }
+}
+
+impl LiveScanProgress {
+    #[inline]
+    pub fn request_cancel(&self) {
+        self.cancel.store(true, Ordering::Relaxed);
+    }
+
+    #[inline]
+    pub fn is_cancelled(&self) -> bool {
+        self.cancel.load(Ordering::Relaxed)
+    }
+
+    pub fn stage_label(&self) -> &'static str {
+        match self.stage.load(Ordering::Relaxed) {
+            STAGE_ENUMERATING => "Enumerating file tree (Win32 FindFirstFileEx)",
+            STAGE_BLAKE3_PREFILTER => "Pre-filtering 8 KB BLAKE3 fingerprints",
+            STAGE_BLAKE3_FULL => "Verifying 256-bit BLAKE3 content digests",
+            _ => "Aggregating storage snapshot",
+        }
+    }
+
+    pub fn elapsed_secs(&self) -> f64 {
+        self.started_at.elapsed().as_secs_f64()
+    }
+}
+
+fn worker_pool_size() -> usize {
+    thread::available_parallelism()
+        .map(|n| n.get().clamp(2, 16))
+        .unwrap_or(8)
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// 1. PARALLEL FOLDER & SORTED CATEGORY SIZE ANALYZER
 // ─────────────────────────────────────────────────────────────────────────────
 
 #[derive(Debug, Clone)]
@@ -19,47 +86,99 @@ pub struct CategorySizeStat {
     pub path: PathBuf,
     pub bytes: u64,
     pub files: u64,
+    pub is_sorted_category: bool,
 }
 
 #[derive(Debug, Clone, Default)]
 pub struct FolderSizeReport {
     pub categories: Vec<CategorySizeStat>,
+    pub all_folders: Vec<CategorySizeStat>,
+    pub loose_root_bytes: u64,
+    pub loose_root_files: u64,
     pub total_sorted_bytes: u64,
     pub total_sorted_files: u64,
+    pub total_dir_bytes: u64,
+    pub total_dir_files: u64,
     pub elapsed_ms: u128,
 }
 
 pub fn calculate_sorted_folder_sizes(target_dir: &Path) -> FolderSizeReport {
     let start = Instant::now();
-    let mut handles = Vec::new();
+    let mut subdirs: Vec<(String, PathBuf, bool)> = Vec::new();
+    let mut loose_root_bytes = 0_u64;
+    let mut loose_root_files = 0_u64;
 
-    for &cat in PARENT_CATEGORIES {
-        let cat_path = target_dir.join(cat);
-        if cat_path.is_dir() {
-            let name = cat.to_string();
-            handles.push(thread::spawn(move || {
-                let (bytes, files) = dir_size_fast(&cat_path);
-                CategorySizeStat {
-                    category: name,
-                    path: cat_path,
+    let _ = for_each_dir_entry(target_dir, |entry| {
+        if entry.is_reparse_point {
+            return;
+        }
+        if entry.is_dir {
+            let name = entry.name.to_string_lossy().to_string();
+            let is_cat = is_parent_category(&name);
+            subdirs.push((name, target_dir.join(&entry.name), is_cat));
+        } else {
+            loose_root_bytes += entry.size_bytes;
+            loose_root_files += 1;
+        }
+    });
+
+    let cursor = Arc::new(AtomicUsize::new(0));
+    let subdirs_arc = Arc::new(subdirs);
+    let workers = worker_pool_size().min(subdirs_arc.len().max(1));
+    let mut handles = Vec::with_capacity(workers);
+
+    for _ in 0..workers {
+        let idx = Arc::clone(&cursor);
+        let items = Arc::clone(&subdirs_arc);
+        handles.push(thread::spawn(move || {
+            let mut local = Vec::new();
+            loop {
+                let i = idx.fetch_add(1, Ordering::Relaxed);
+                if i >= items.len() {
+                    break;
+                }
+                let (ref name, ref path, is_cat) = items[i];
+                let (bytes, files) = dir_size_fast(path);
+                local.push(CategorySizeStat {
+                    category: name.clone(),
+                    path: path.clone(),
                     bytes,
                     files,
-                }
-            }));
-        }
+                    is_sorted_category: is_cat,
+                });
+            }
+            local
+        }));
     }
 
-    let mut categories: Vec<CategorySizeStat> =
-        handles.into_iter().filter_map(|h| h.join().ok()).collect();
-    categories.sort_by(|a, b| b.bytes.cmp(&a.bytes));
+    let mut all_folders: Vec<CategorySizeStat> = Vec::with_capacity(subdirs_arc.len());
+    for h in handles {
+        if let Ok(mut part) = h.join() {
+            all_folders.append(&mut part);
+        }
+    }
+    all_folders.sort_by(|a, b| b.bytes.cmp(&a.bytes));
+
+    let categories: Vec<CategorySizeStat> = all_folders
+        .iter()
+        .filter(|c| c.is_sorted_category)
+        .cloned()
+        .collect();
 
     let total_sorted_bytes = categories.iter().map(|c| c.bytes).sum();
     let total_sorted_files = categories.iter().map(|c| c.files).sum();
+    let folders_bytes: u64 = all_folders.iter().map(|c| c.bytes).sum();
+    let folders_files: u64 = all_folders.iter().map(|c| c.files).sum();
 
     FolderSizeReport {
         categories,
+        all_folders,
+        loose_root_bytes,
+        loose_root_files,
         total_sorted_bytes,
         total_sorted_files,
+        total_dir_bytes: folders_bytes + loose_root_bytes,
+        total_dir_files: folders_files + loose_root_files,
         elapsed_ms: start.elapsed().as_millis(),
     }
 }
@@ -70,35 +189,29 @@ fn dir_size_fast(root: &Path) -> (u64, u64) {
     let mut stack = vec![root.to_path_buf()];
 
     while let Some(dir) = stack.pop() {
-        let Ok(entries) = fs::read_dir(&dir) else {
-            continue;
-        };
-        for entry in entries.flatten() {
-            let Ok(ft) = entry.file_type() else {
-                continue;
-            };
-            if ft.is_symlink() {
-                continue;
+        let _ = for_each_dir_entry(&dir, |entry| {
+            if entry.is_reparse_point {
+                return;
             }
-            if ft.is_dir() {
-                stack.push(entry.path());
-            } else if ft.is_file() {
-                total_bytes += fast_entry_size(&entry);
+            if entry.is_dir {
+                stack.push(dir.join(entry.name));
+            } else {
+                total_bytes += entry.size_bytes;
                 total_files += 1;
             }
-        }
+        });
     }
     (total_bytes, total_files)
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
-// 2. DEEP FOLDER INSIGHTS (Duplicates, Temp/Junk, Empty Folders, Largest Files)
-//    Inspired by open-source Rust cleaners Czkawka & dua-cli
+// 2. DEEP FOLDER CLEANER (3-Stage Parallel BLAKE3 Duplicates, Temp/Junk, Empty)
 // ─────────────────────────────────────────────────────────────────────────────
 
 #[derive(Debug, Clone)]
 pub struct DuplicateGroup {
     pub size_bytes: u64,
+    pub blake3_short: String,
     pub original: PathBuf,
     pub duplicates: Vec<PathBuf>,
 }
@@ -124,7 +237,14 @@ pub struct DeepCleanReport {
     pub empty_dirs: Vec<PathBuf>,
     pub largest_files: Vec<FileStatEntry>,
     pub scanned_files: usize,
+    pub scanned_bytes: u64,
     pub elapsed_ms: u128,
+}
+
+impl DeepCleanReport {
+    pub fn potential_cleanup_bytes(&self) -> u64 {
+        self.duplicate_wasted_bytes + self.junk_bytes
+    }
 }
 
 pub fn is_junk_or_temp_file(path: &Path, size_bytes: u64) -> bool {
@@ -135,7 +255,7 @@ pub fn is_junk_or_temp_file(path: &Path, size_bytes: u64) -> bool {
         return false;
     };
     let lower_name = name.to_ascii_lowercase();
-    if matches!(lower_name.as_str(), "thumbs.db" | ".ds_store")
+    if matches!(lower_name.as_str(), "thumbs.db" | ".ds_store" | "desktop.ini.bak")
         || lower_name.starts_with("~$")
     {
         return true;
@@ -149,20 +269,23 @@ pub fn is_junk_or_temp_file(path: &Path, size_bytes: u64) -> bool {
     false
 }
 
-pub fn analyze_deep_clean(root: &Path, cancel: &AtomicBool) -> DeepCleanReport {
+pub fn analyze_deep_clean(root: &Path, progress: &LiveScanProgress) -> DeepCleanReport {
     let start = Instant::now();
+    progress.stage.store(STAGE_ENUMERATING, Ordering::Relaxed);
+
     let mut all_files: Vec<FileStatEntry> = Vec::new();
     let mut empty_dirs: Vec<PathBuf> = Vec::new();
 
-    collect_folder_tree(root, true, cancel, &mut all_files, &mut empty_dirs);
+    collect_folder_tree(root, true, progress, &mut all_files, &mut empty_dirs);
 
     let scanned_files = all_files.len();
+    let scanned_bytes = progress.scanned_bytes.load(Ordering::Relaxed);
     let mut junk_files = Vec::new();
     let mut junk_bytes = 0_u64;
     let mut by_size: HashMap<u64, Vec<PathBuf>> = HashMap::new();
 
     for f in &all_files {
-        if cancel.load(Ordering::Relaxed) {
+        if progress.is_cancelled() {
             break;
         }
         if AppConfig::is_protected_file(&f.path) {
@@ -177,13 +300,14 @@ pub fn analyze_deep_clean(root: &Path, cancel: &AtomicBool) -> DeepCleanReport {
         }
     }
 
-    // Stage 1 -> Stage 2 (8 KB head+tail fast fingerprint) -> Stage 3 (full 128-bit content hash)
     let size_groups: Vec<(u64, Vec<PathBuf>)> = by_size
         .into_iter()
         .filter(|(_, paths)| paths.len() > 1)
         .collect();
 
-    let mut duplicate_groups = find_duplicates_3stage(size_groups, cancel);
+    let mut duplicate_groups = find_duplicates_parallel_blake3(size_groups, progress);
+    progress.stage.store(STAGE_AGGREGATING, Ordering::Relaxed);
+
     duplicate_groups.sort_by(|a, b| b.wasted_bytes().cmp(&a.wasted_bytes()));
     let duplicate_wasted_bytes = duplicate_groups.iter().map(|g| g.wasted_bytes()).sum();
 
@@ -191,7 +315,7 @@ pub fn analyze_deep_clean(root: &Path, cancel: &AtomicBool) -> DeepCleanReport {
 
     let mut largest_files = all_files;
     largest_files.sort_by(|a, b| b.size_bytes.cmp(&a.size_bytes));
-    largest_files.truncate(50);
+    largest_files.truncate(100);
 
     DeepCleanReport {
         duplicate_groups,
@@ -201,160 +325,263 @@ pub fn analyze_deep_clean(root: &Path, cancel: &AtomicBool) -> DeepCleanReport {
         empty_dirs,
         largest_files,
         scanned_files,
+        scanned_bytes,
         elapsed_ms: start.elapsed().as_millis(),
     }
 }
 
-/// Bottom-up recursive walk collecting all files + detecting empty directories
 fn collect_folder_tree(
     dir: &Path,
     is_root: bool,
-    cancel: &AtomicBool,
+    progress: &LiveScanProgress,
     files: &mut Vec<FileStatEntry>,
     empty_dirs: &mut Vec<PathBuf>,
 ) -> bool {
-    if cancel.load(Ordering::Relaxed) {
+    if progress.is_cancelled() {
         return false;
     }
-    let Ok(entries) = fs::read_dir(dir) else {
-        return false;
-    };
 
+    let mut child_dirs: Vec<PathBuf> = Vec::new();
+    let mut batch_files = 0_u64;
+    let mut batch_bytes = 0_u64;
     let mut has_live_children = false;
-    for entry in entries.flatten() {
-        let Ok(ft) = entry.file_type() else {
-            continue;
-        };
-        if ft.is_symlink() {
+
+    let res = for_each_dir_entry(dir, |entry| {
+        if entry.is_reparse_point {
             has_live_children = true;
-            continue;
+            return;
         }
-        let path = entry.path();
-        if ft.is_dir() {
-            let child_non_empty = collect_folder_tree(&path, false, cancel, files, empty_dirs);
-            if child_non_empty {
-                has_live_children = true;
-            }
-        } else if ft.is_file() {
+        let path = dir.join(entry.name);
+        if entry.is_dir {
+            child_dirs.push(path);
+        } else {
             has_live_children = true;
-            let size_bytes = fast_entry_size(&entry);
-            files.push(FileStatEntry { path, size_bytes });
+            batch_files += 1;
+            batch_bytes += entry.size_bytes;
+            files.push(FileStatEntry {
+                path,
+                size_bytes: entry.size_bytes,
+            });
+        }
+    });
+
+    if res.is_err() {
+        return false;
+    }
+
+    if batch_files > 0 {
+        progress
+            .scanned_files
+            .fetch_add(batch_files, Ordering::Relaxed);
+        progress
+            .scanned_bytes
+            .fetch_add(batch_bytes, Ordering::Relaxed);
+    }
+
+    for sub in child_dirs {
+        if collect_folder_tree(&sub, false, progress, files, empty_dirs) {
+            has_live_children = true;
         }
     }
 
-    if !is_root && !has_live_children {
+    if !is_root && !has_live_children && !progress.is_cancelled() {
         empty_dirs.push(dir.to_path_buf());
     }
     has_live_children
 }
 
-fn find_duplicates_3stage(
+fn short_hex(digest: &[u8; OUT_LEN]) -> String {
+    format!(
+        "{:02x}{:02x}{:02x}{:02x}{:02x}{:02x}",
+        digest[0], digest[1], digest[2], digest[3], digest[4], digest[5]
+    )
+}
+
+fn find_duplicates_parallel_blake3(
     size_groups: Vec<(u64, Vec<PathBuf>)>,
-    cancel: &AtomicBool,
+    progress: &LiveScanProgress,
 ) -> Vec<DuplicateGroup> {
-    let mut results = Vec::new();
+    if size_groups.is_empty() || progress.is_cancelled() {
+        return Vec::new();
+    }
+
+    // Separate small files (<= 8 KB, skip straight to full BLAKE3) and larger files (> 8 KB, 8 KB pre-filter)
+    let mut full_candidates: Vec<(u64, PathBuf)> = Vec::new();
+    let mut prefilter_tasks: Vec<(u64, PathBuf)> = Vec::new();
 
     for (size, paths) in size_groups {
-        if cancel.load(Ordering::Relaxed) {
-            break;
-        }
-
-        // Stage 2: Fast 8 KB (4 KB head + 4 KB tail) fingerprint for files > 8 KB
-        let candidate_buckets: Vec<Vec<PathBuf>> = if size > 8192 {
-            let mut partial_map: HashMap<u64, Vec<PathBuf>> = HashMap::new();
+        if size <= 8192 {
             for p in paths {
-                if let Ok(fp) = partial_fingerprint(&p, size) {
-                    partial_map.entry(fp).or_default().push(p);
-                }
+                full_candidates.push((size, p));
             }
-            partial_map
-                .into_values()
-                .filter(|v| v.len() > 1)
-                .collect()
         } else {
-            vec![paths]
-        };
-
-        // Stage 3: Full 128-bit streaming content hash
-        for bucket in candidate_buckets {
-            if cancel.load(Ordering::Relaxed) {
-                break;
+            for p in paths {
+                prefilter_tasks.push((size, p));
             }
-            let mut full_map: HashMap<u128, Vec<PathBuf>> = HashMap::new();
-            for p in bucket {
-                if let Ok(digest) = full_hash_128(&p) {
-                    full_map.entry(digest).or_default().push(p);
+        }
+    }
+
+    // Stage 2: Parallel 8 KB Head+Tail BLAKE3 Pre-filter across CPU worker pool
+    if !prefilter_tasks.is_empty() && !progress.is_cancelled() {
+        progress
+            .stage
+            .store(STAGE_BLAKE3_PREFILTER, Ordering::Relaxed);
+
+        let tasks_arc = Arc::new(prefilter_tasks);
+        let cursor = Arc::new(AtomicUsize::new(0));
+        let workers = worker_pool_size().min(tasks_arc.len().max(1));
+
+        let partial_results: Vec<(u64, [u8; OUT_LEN], PathBuf)> = thread::scope(|s| {
+            let mut handles = Vec::with_capacity(workers);
+            for _ in 0..workers {
+                let tasks = Arc::clone(&tasks_arc);
+                let idx = Arc::clone(&cursor);
+                handles.push(s.spawn(move || {
+                    let mut out = Vec::new();
+                    loop {
+                        if progress.is_cancelled() {
+                            break;
+                        }
+                        let i = idx.fetch_add(1, Ordering::Relaxed);
+                        if i >= tasks.len() {
+                            break;
+                        }
+                        let (size, ref path) = tasks[i];
+                        if let Ok(fp) = partial_file_blake3(path, size) {
+                            out.push((size, fp, path.clone()));
+                        }
+                    }
+                    out
+                }));
+            }
+
+            let mut merged = Vec::new();
+            for h in handles {
+                if let Ok(mut v) = h.join() {
+                    merged.append(&mut v);
                 }
             }
-            for (_, mut identical) in full_map {
-                if identical.len() > 1 {
-                    identical.sort();
-                    let original = identical.remove(0);
-                    results.push(DuplicateGroup {
-                        size_bytes: size,
-                        original,
-                        duplicates: identical,
-                    });
+            merged
+        });
+
+        let mut partial_buckets: HashMap<(u64, [u8; OUT_LEN]), Vec<PathBuf>> = HashMap::new();
+        for (size, fp, path) in partial_results {
+            partial_buckets.entry((size, fp)).or_default().push(path);
+        }
+
+        for ((size, _), bucket) in partial_buckets {
+            if bucket.len() > 1 {
+                for p in bucket {
+                    full_candidates.push((size, p));
                 }
             }
         }
     }
 
-    results
+    if full_candidates.is_empty() || progress.is_cancelled() {
+        return Vec::new();
+    }
+
+    // Stage 3: Parallel 256-bit Streaming BLAKE3 Verification across CPU worker pool
+    progress.stage.store(STAGE_BLAKE3_FULL, Ordering::Relaxed);
+
+    let full_arc = Arc::new(full_candidates);
+    let cursor = Arc::new(AtomicUsize::new(0));
+    let workers = worker_pool_size().min(full_arc.len().max(1));
+
+    let full_results: Vec<(u64, [u8; OUT_LEN], PathBuf)> = thread::scope(|s| {
+        let mut handles = Vec::with_capacity(workers);
+        for _ in 0..workers {
+            let tasks = Arc::clone(&full_arc);
+            let idx = Arc::clone(&cursor);
+            handles.push(s.spawn(move || {
+                let mut out = Vec::new();
+                loop {
+                    if progress.is_cancelled() {
+                        break;
+                    }
+                    let i = idx.fetch_add(1, Ordering::Relaxed);
+                    if i >= tasks.len() {
+                        break;
+                    }
+                    let (size, ref path) = tasks[i];
+                    if let Ok(Some(digest)) = full_file_blake3(path, &progress.cancel) {
+                        out.push((size, digest, path.clone()));
+                    }
+                }
+                out
+            }));
+        }
+
+        let mut merged = Vec::new();
+        for h in handles {
+            if let Ok(mut v) = h.join() {
+                merged.append(&mut v);
+            }
+        }
+        merged
+    });
+
+    let mut exact_buckets: HashMap<(u64, [u8; OUT_LEN]), Vec<PathBuf>> = HashMap::new();
+    for (size, digest, path) in full_results {
+        exact_buckets.entry((size, digest)).or_default().push(path);
+    }
+
+    let mut groups = Vec::new();
+    for ((size, digest), mut identical) in exact_buckets {
+        if identical.len() > 1 {
+            identical.sort();
+            let original = identical.remove(0);
+            let dup_count = identical.len() as u64;
+            progress
+                .matched_items
+                .fetch_add(dup_count, Ordering::Relaxed);
+            progress
+                .matched_bytes
+                .fetch_add(size * dup_count, Ordering::Relaxed);
+            groups.push(DuplicateGroup {
+                size_bytes: size,
+                blake3_short: short_hex(&digest),
+                original,
+                duplicates: identical,
+            });
+        }
+    }
+
+    groups
 }
 
-fn partial_fingerprint(path: &Path, size: u64) -> std::io::Result<u64> {
-    let mut file = File::open(path)?;
-    let mut buf = [0_u8; 4096];
-    let n1 = file.read(&mut buf)?;
-    let mut h: u64 = 0xcbf29ce484222325;
-    for &b in &buf[..n1] {
-        h ^= b as u64;
-        h = h.wrapping_mul(0x100000001b3);
-    }
-    if size > 4096 {
-        file.seek(SeekFrom::End(-4096))?;
-        let n2 = file.read(&mut buf)?;
-        for &b in &buf[..n2] {
-            h ^= b as u64;
-            h = h.wrapping_mul(0x100000001b3);
-        }
-    }
-    Ok(h)
-}
+/// Asynchronous cleanup helper for removing duplicate copies, junk files, or empty directories off the UI thread.
+pub fn delete_paths_batch(files: Vec<PathBuf>, dirs: Vec<PathBuf>) -> (usize, Vec<String>) {
+    let mut removed = 0_usize;
+    let mut errors = Vec::new();
 
-fn full_hash_128(path: &Path) -> std::io::Result<u128> {
-    let mut file = File::open(path)?;
-    let mut buf = vec![0_u8; 131_072]; // 128 KB streaming chunks
-    let mut h1: u64 = 0xcbf29ce484222325;
-    let mut h2: u64 = 0x84222325cbf29ce4;
-
-    loop {
-        let n = file.read(&mut buf)?;
-        if n == 0 {
-            break;
+    for f in files {
+        if AppConfig::is_protected_file(&f) {
+            continue;
         }
-        for (i, &b) in buf[..n].iter().enumerate() {
-            h1 ^= b as u64;
-            h1 = h1.wrapping_mul(0x100000001b3);
-            h2 = h2.rotate_left(5) ^ ((b as u64).wrapping_add(i as u64));
-            h2 = h2.wrapping_mul(0x9e3779b97f4a7c15);
+        match fs::remove_file(&f) {
+            Ok(()) => removed += 1,
+            Err(e) => errors.push(format!("{}: {e}", f.display())),
         }
     }
-    Ok(((h1 as u128) << 64) | (h2 as u128))
+
+    // Remove deepest directories first so parent directories that become empty are removed cleanly
+    let mut sorted_dirs = dirs;
+    sorted_dirs.sort_by_key(|b| std::cmp::Reverse(b.components().count()));
+    for d in sorted_dirs {
+        match fs::remove_dir(&d).or_else(|_| fs::remove_dir_all(&d)) {
+            Ok(()) => removed += 1,
+            Err(e) => errors.push(format!("{}: {e}", d.display())),
+        }
+    }
+
+    (removed, errors)
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
-// 3. MULTI-DRIVE PARALLEL VIDEO LOCATOR & SIZE ANALYZER (On-Demand)
+// 3. MULTI-DRIVE PARALLEL VIDEO LOCATOR & SIZE ANALYZER (Win32 FindFirstFileEx)
 // ─────────────────────────────────────────────────────────────────────────────
-
-#[derive(Debug, Clone)]
-pub struct DriveInfo {
-    pub root: PathBuf,
-    pub label: String,
-    pub total_bytes: u64,
-    pub free_bytes: u64,
-}
 
 #[derive(Debug, Clone)]
 pub struct DriveVideoSummary {
@@ -386,76 +613,8 @@ pub struct DiskVideoReport {
     pub total_videos: usize,
     pub total_video_bytes: u64,
     pub scanned_files: u64,
+    pub scanned_bytes: u64,
     pub elapsed_ms: u128,
-}
-
-pub struct LiveScanProgress {
-    pub scanned_files: AtomicU64,
-    pub found_videos: AtomicU64,
-    pub found_video_bytes: AtomicU64,
-    pub cancel: AtomicBool,
-}
-
-impl Default for LiveScanProgress {
-    fn default() -> Self {
-        Self {
-            scanned_files: AtomicU64::new(0),
-            found_videos: AtomicU64::new(0),
-            found_video_bytes: AtomicU64::new(0),
-            cancel: AtomicBool::new(false),
-        }
-    }
-}
-
-#[cfg(windows)]
-#[link(name = "kernel32")]
-extern "system" {
-    fn GetLogicalDrives() -> u32;
-    fn GetDiskFreeSpaceExW(
-        lp_directory_name: *const u16,
-        lp_free_bytes_available_to_caller: *mut u64,
-        lp_total_number_of_bytes: *mut u64,
-        lp_total_number_of_free_bytes: *mut u64,
-    ) -> i32;
-}
-
-pub fn list_available_drives() -> Vec<DriveInfo> {
-    #[cfg(windows)]
-    {
-        let mut drives = Vec::new();
-        let mask = unsafe { GetLogicalDrives() };
-        for i in 0..26_u32 {
-            if (mask & (1 << i)) != 0 {
-                let letter = (b'A' + (i as u8)) as char;
-                let root_str = format!("{letter}:\\");
-                let wide: Vec<u16> = format!("{root_str}\0").encode_utf16().collect();
-                let mut avail: u64 = 0;
-                let mut total: u64 = 0;
-                let mut free: u64 = 0;
-                let ok = unsafe {
-                    GetDiskFreeSpaceExW(wide.as_ptr(), &mut avail, &mut total, &mut free)
-                };
-                if ok != 0 && total > 0 {
-                    drives.push(DriveInfo {
-                        root: PathBuf::from(&root_str),
-                        label: format!("{letter}:"),
-                        total_bytes: total,
-                        free_bytes: free,
-                    });
-                }
-            }
-        }
-        drives
-    }
-    #[cfg(not(windows))]
-    {
-        vec![DriveInfo {
-            root: PathBuf::from("/"),
-            label: "/".to_string(),
-            total_bytes: 0,
-            free_bytes: 0,
-        }]
-    }
 }
 
 fn should_skip_system_dir(name: &str) -> bool {
@@ -467,20 +626,18 @@ fn should_skip_system_dir(name: &str) -> bool {
         || name.eq_ignore_ascii_case("Recovery")
 }
 
-/// Parallel work-queue directory scanner across `available_parallelism()` worker threads
 pub fn scan_drives_for_videos(
     roots: Vec<PathBuf>,
     progress: Arc<LiveScanProgress>,
 ) -> DiskVideoReport {
     let start = Instant::now();
+    progress.stage.store(STAGE_ENUMERATING, Ordering::Relaxed);
+
     let queue: Arc<Mutex<Vec<PathBuf>>> = Arc::new(Mutex::new(roots));
     let active_workers = Arc::new(AtomicUsize::new(0));
     let collected: Arc<Mutex<Vec<VideoFileEntry>>> = Arc::new(Mutex::new(Vec::new()));
 
-    let worker_count = thread::available_parallelism()
-        .map(|n| n.get().clamp(2, 16))
-        .unwrap_or(8);
-
+    let worker_count = worker_pool_size();
     let mut handles = Vec::with_capacity(worker_count);
 
     for _ in 0..worker_count {
@@ -494,7 +651,7 @@ pub fn scan_drives_for_videos(
             let mut local_sub_dirs: Vec<PathBuf> = Vec::with_capacity(32);
 
             loop {
-                if prog.cancel.load(Ordering::Relaxed) {
+                if prog.is_cancelled() {
                     break;
                 }
 
@@ -515,45 +672,50 @@ pub fn scan_drives_for_videos(
                     continue;
                 };
 
-                if let Ok(entries) = fs::read_dir(&dir) {
-                    let mut batch_files = 0_u64;
-                    for entry in entries.flatten() {
-                        let Ok(ft) = entry.file_type() else {
-                            continue;
-                        };
-                        if ft.is_symlink() {
-                            continue;
-                        }
-                        if ft.is_dir() {
-                            let file_name = entry.file_name();
-                            if let Some(s) = file_name.to_str() {
-                                if should_skip_system_dir(s) {
-                                    continue;
-                                }
+                let mut batch_files = 0_u64;
+                let mut batch_bytes = 0_u64;
+                let mut batch_vids = 0_u64;
+                let mut batch_vid_bytes = 0_u64;
+
+                let _ = for_each_dir_entry(&dir, |entry| {
+                    if entry.is_reparse_point {
+                        return;
+                    }
+                    if entry.is_dir {
+                        if let Some(s) = entry.name.to_str() {
+                            if should_skip_system_dir(s) {
+                                return;
                             }
-                            local_sub_dirs.push(entry.path());
-                        } else if ft.is_file() {
-                            batch_files += 1;
-                            let path = entry.path();
-                            if let Some(ext) = path.extension().and_then(|e| e.to_str()) {
-                                if is_video_extension(ext) {
-                                    let size_bytes = fast_entry_size(&entry);
-                                    let drive = drive_prefix(&path);
-                                    prog.found_videos.fetch_add(1, Ordering::Relaxed);
-                                    prog.found_video_bytes
-                                        .fetch_add(size_bytes, Ordering::Relaxed);
-                                    local_videos.push(VideoFileEntry {
-                                        path,
-                                        drive,
-                                        size_bytes,
-                                    });
-                                }
+                        }
+                        local_sub_dirs.push(dir.join(entry.name));
+                    } else {
+                        batch_files += 1;
+                        batch_bytes += entry.size_bytes;
+                        let name_path = Path::new(&entry.name);
+                        if let Some(ext) = name_path.extension().and_then(|e| e.to_str()) {
+                            if is_video_extension(ext) {
+                                let full_path = dir.join(&entry.name);
+                                let drive = drive_prefix(&full_path);
+                                batch_vids += 1;
+                                batch_vid_bytes += entry.size_bytes;
+                                local_videos.push(VideoFileEntry {
+                                    path: full_path,
+                                    drive,
+                                    size_bytes: entry.size_bytes,
+                                });
                             }
                         }
                     }
-                    if batch_files > 0 {
-                        prog.scanned_files.fetch_add(batch_files, Ordering::Relaxed);
-                    }
+                });
+
+                if batch_files > 0 {
+                    prog.scanned_files.fetch_add(batch_files, Ordering::Relaxed);
+                    prog.scanned_bytes.fetch_add(batch_bytes, Ordering::Relaxed);
+                }
+                if batch_vids > 0 {
+                    prog.matched_items.fetch_add(batch_vids, Ordering::Relaxed);
+                    prog.matched_bytes
+                        .fetch_add(batch_vid_bytes, Ordering::Relaxed);
                 }
 
                 if !local_sub_dirs.is_empty() {
@@ -573,6 +735,8 @@ pub fn scan_drives_for_videos(
     for h in handles {
         let _ = h.join();
     }
+
+    progress.stage.store(STAGE_AGGREGATING, Ordering::Relaxed);
 
     let mut videos = match Arc::try_unwrap(collected) {
         Ok(mutex) => mutex.into_inner().unwrap_or_default(),
@@ -621,10 +785,10 @@ pub fn scan_drives_for_videos(
         })
         .collect();
     hotspots.sort_by(|a, b| b.total_bytes.cmp(&a.total_bytes));
-    hotspots.truncate(80);
+    hotspots.truncate(150);
 
-    // Keep top 300 largest individual videos for snappy UI rendering
-    videos.truncate(300);
+    // Keep top 500 largest individual videos; virtualized UI renders them in O(visible_rows)
+    videos.truncate(500);
 
     DiskVideoReport {
         per_drive,
@@ -633,6 +797,7 @@ pub fn scan_drives_for_videos(
         total_videos,
         total_video_bytes,
         scanned_files: progress.scanned_files.load(Ordering::Relaxed),
+        scanned_bytes: progress.scanned_bytes.load(Ordering::Relaxed),
         elapsed_ms: start.elapsed().as_millis(),
     }
 }
@@ -670,7 +835,7 @@ mod tests {
     use std::time::{SystemTime, UNIX_EPOCH};
 
     #[test]
-    fn detects_duplicates_junk_empty_and_videos() {
+    fn detects_blake3_duplicates_junk_empty_and_videos() {
         let nanos = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .unwrap()
@@ -678,22 +843,26 @@ mod tests {
         let root = std::env::temp_dir().join(format!("bee_scan_test_{nanos}"));
         fs::create_dir_all(root.join("EmptySub")).unwrap();
         fs::create_dir_all(root.join("Videos")).unwrap();
+        fs::create_dir_all(root.join("CustomWork")).unwrap();
 
         let payload = vec![42_u8; 16_384];
         fs::write(root.join("doc_a.pdf"), &payload).unwrap();
         fs::write(root.join("doc_b_copy.pdf"), &payload).unwrap();
         fs::write(root.join("partial.crdownload"), b"temp").unwrap();
         fs::write(root.join("Videos").join("clip.mp4"), vec![7_u8; 20_000]).unwrap();
+        fs::write(root.join("CustomWork").join("asset.bin"), vec![1_u8; 5_000]).unwrap();
 
-        let cancel = AtomicBool::new(false);
-        let deep = analyze_deep_clean(&root, &cancel);
+        let deep_prog = LiveScanProgress::default();
+        let deep = analyze_deep_clean(&root, &deep_prog);
         assert_eq!(deep.duplicate_groups.len(), 1);
         assert_eq!(deep.duplicate_wasted_bytes, 16_384);
+        assert_eq!(deep.duplicate_groups[0].blake3_short.len(), 12);
         assert_eq!(deep.junk_files.len(), 1);
         assert_eq!(deep.empty_dirs.len(), 1);
 
         let sizes = calculate_sorted_folder_sizes(&root);
         assert_eq!(sizes.total_sorted_bytes, 20_000);
+        assert_eq!(sizes.all_folders.len(), 3);
 
         let prog = Arc::new(LiveScanProgress::default());
         let vid = scan_drives_for_videos(vec![root.clone()], prog);

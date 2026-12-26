@@ -15,13 +15,19 @@ extern "system" {
     fn DwmExtendFrameIntoClientArea(hwnd: *mut core::ffi::c_void, mar_inset: *const Margins) -> i32;
 }
 
+/// Applies native Windows 11 DWM Mica material (`DWMSBT_MAINWINDOW = 2`), rounded window geometry,
+/// and immersive dark/light native title bar synchronization.
 #[cfg(windows)]
-pub fn apply_windows_glass(theme: GlassTheme) {
+pub fn apply_windows_mica(theme: GlassTheme) {
     use windows_sys::Win32::Graphics::Dwm::{
         DwmSetWindowAttribute, DWMWA_SYSTEMBACKDROP_TYPE, DWMWA_USE_IMMERSIVE_DARK_MODE,
         DWMWA_WINDOW_CORNER_PREFERENCE,
     };
     use windows_sys::Win32::UI::WindowsAndMessaging::{FindWindowW, GetForegroundWindow};
+
+    const DWMSBT_MAINWINDOW_MICA: i32 = 2;
+    const DWMWCP_ROUND: i32 = 2;
+    const DWMWA_MICA_EFFECT_LEGACY: u32 = 1029;
 
     unsafe {
         let title: Vec<u16> = "BeeCleaner\0".encode_utf16().collect();
@@ -52,23 +58,33 @@ pub fn apply_windows_glass(theme: GlassTheme) {
             std::mem::size_of::<i32>() as u32,
         );
 
-        let round_corners: i32 = 2;
         let _ = DwmSetWindowAttribute(
             hwnd,
             DWMWA_WINDOW_CORNER_PREFERENCE as u32,
-            &round_corners as *const _ as *const _,
+            &DWMWCP_ROUND as *const _ as *const _,
             std::mem::size_of::<i32>() as u32,
         );
 
-        let backdrop: i32 = 3; // DWMSBT_TRANSIENTWINDOW (Acrylic)
-        let _ = DwmSetWindowAttribute(
+        // Windows 11 22H2+ native Mica backdrop
+        let hr = DwmSetWindowAttribute(
             hwnd,
             DWMWA_SYSTEMBACKDROP_TYPE as u32,
-            &backdrop as *const _ as *const _,
+            &DWMSBT_MAINWINDOW_MICA as *const _ as *const _,
             std::mem::size_of::<i32>() as u32,
         );
+
+        // Fallback for Windows 11 21H2 (Build 22000)
+        if hr != 0 {
+            let enable_mica: i32 = 1;
+            let _ = DwmSetWindowAttribute(
+                hwnd,
+                DWMWA_MICA_EFFECT_LEGACY,
+                &enable_mica as *const _ as *const _,
+                std::mem::size_of::<i32>() as u32,
+            );
+        }
     }
 }
 
 #[cfg(not(windows))]
-pub fn apply_windows_glass(_theme: GlassTheme) {}
+pub fn apply_windows_mica(_theme: GlassTheme) {}
