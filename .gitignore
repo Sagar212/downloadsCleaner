@@ -1,4 +1,5 @@
 /target
+/dist
 Cargo.lock
 glass-clean.config.json
 *.pdb
