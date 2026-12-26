@@ -133,13 +133,13 @@ fn configure_glass_style(ctx: &egui::Context) {
     visuals.extreme_bg_color = Color32::from_rgba_unmultiplied(10, 13, 20, 220);
     visuals.widgets.noninteractive.bg_fill = Color32::from_rgba_unmultiplied(255, 255, 255, 14);
     visuals.widgets.noninteractive.bg_stroke =
-        Stroke::new(1.0, Color32::from_rgba_unmultiplied(255, 255, 255, 28));
+        Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(255, 255, 255, 28));
     visuals.widgets.inactive.bg_fill = Color32::from_rgba_unmultiplied(255, 255, 255, 18);
     visuals.widgets.inactive.bg_stroke =
-        Stroke::new(1.0, Color32::from_rgba_unmultiplied(255, 255, 255, 36));
+        Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(255, 255, 255, 36));
     visuals.widgets.hovered.bg_fill = Color32::from_rgba_unmultiplied(120, 185, 255, 42);
     visuals.widgets.hovered.bg_stroke =
-        Stroke::new(1.0, Color32::from_rgba_unmultiplied(145, 210, 255, 130));
+        Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(145, 210, 255, 130));
     visuals.widgets.active.bg_fill = Color32::from_rgba_unmultiplied(80, 165, 255, 75);
     visuals.selection.bg_fill = Color32::from_rgba_unmultiplied(88, 172, 255, 90);
     ctx.set_visuals(visuals);
@@ -149,7 +149,7 @@ fn glass_card() -> Frame {
     Frame::new()
         .fill(Color32::from_rgba_unmultiplied(255, 255, 255, 16))
         .stroke(Stroke::new(
-            1.0,
+            1.0_f32,
             Color32::from_rgba_unmultiplied(255, 255, 255, 38),
         ))
         .corner_radius(CornerRadius::same(14))
@@ -178,15 +178,7 @@ impl eframe::App for GlassCleanApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         if !self.glass_applied {
             self.glass_applied = true;
-            #[cfg(windows)]
-            {
-                use eframe::raw_window_handle::{HasWindowHandle, RawWindowHandle};
-                if let Ok(handle) = _frame.window_handle() {
-                    if let RawWindowHandle::Win32(win32) = handle.as_raw() {
-                        crate::glass::apply_windows_glass(win32.hwnd.get());
-                    }
-                }
-            }
+            crate::glass::apply_windows_glass_to_active_window();
         }
 
         egui::CentralPanel::default()
@@ -220,7 +212,7 @@ impl eframe::App for GlassCleanApp {
                         Frame::new()
                             .fill(Color32::from_rgba_unmultiplied(56, 189, 248, 30))
                             .stroke(Stroke::new(
-                                1.0,
+                                1.0_f32,
                                 Color32::from_rgba_unmultiplied(125, 211, 252, 90),
                             ))
                             .corner_radius(CornerRadius::same(20))
@@ -355,7 +347,7 @@ impl eframe::App for GlassCleanApp {
                                         26,
                                     ))
                                     .stroke(Stroke::new(
-                                        1.0,
+                                        1.0_f32,
                                         Color32::from_rgba_unmultiplied(
                                             col.r(),
                                             col.g(),

@@ -19,7 +19,6 @@ pub const PARENT_CATEGORIES: &[&str] = &[
 pub struct PlannedMove {
     pub from: PathBuf,
     pub to: PathBuf,
-    pub category: String,
     pub is_dir: bool,
 }
 
@@ -105,7 +104,6 @@ pub fn scan_directory(
             report.moves.push(PlannedMove {
                 from: path,
                 to: dest,
-                category: parent_cat.to_string(),
                 is_dir: true,
             });
         } else if path.is_file() {
@@ -140,7 +138,6 @@ pub fn scan_directory(
             report.moves.push(PlannedMove {
                 from: path,
                 to: dest,
-                category: parent_cat.to_string(),
                 is_dir: false,
             });
         }

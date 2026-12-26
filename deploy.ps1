@@ -1,7 +1,8 @@
 param(
     [string]$DeployTo = "",
     [switch]$Launch,
-    [switch]$SkipTests
+    [switch]$SkipTests,
+    [switch]$Offline
 )
 
 $ErrorActionPreference = "Stop"
@@ -18,16 +19,19 @@ if ($CargoToml -match 'version\s*=\s*"([^"]+)"') {
 
 Write-Host "=== GlassClean v$Version Automated Build & Deploy ===" -ForegroundColor Cyan
 
+$CargoFlags = @()
+if ($Offline) { $CargoFlags += "--offline" }
+
 if (-not $SkipTests) {
     Write-Host "`n[1/4] Running unit tests..." -ForegroundColor Yellow
-    cargo test
+    cargo test @CargoFlags
     if ($LASTEXITCODE -ne 0) { throw "cargo test failed with exit code $LASTEXITCODE" }
 } else {
     Write-Host "`n[1/4] Skipping tests (-SkipTests)." -ForegroundColor DarkGray
 }
 
 Write-Host "`n[2/4] Building release binary..." -ForegroundColor Yellow
-cargo build --release
+cargo build --release @CargoFlags
 if ($LASTEXITCODE -ne 0) { throw "cargo build --release failed with exit code $LASTEXITCODE" }
 
 $ExeSource = Join-Path $Root "target\release\glass-clean.exe"
