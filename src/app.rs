@@ -936,9 +936,15 @@ impl BeeCleanerApp {
                     ui.spacing_mut().item_spacing.x = gap;
 
                     // LEFT HERO CARD: Multi-Drive System Storage Pool (e.g. 5.00 TB • 5 drives)
-                    ui.allocate_ui(Vec2::new(pool_w, 152.0), |ui| {
+                    ui.allocate_ui_with_layout(
+                        Vec2::new(pool_w, 152.0),
+                        egui::Layout::top_down(egui::Align::Min),
+                        |ui| {
+                        ui.set_max_width(pool_w);
                         frosted_card(ui, p, |ui| {
-                            ui.set_width(ui.available_width());
+                            let inner_w = (pool_w - 36.0).max(200.0);
+                            ui.set_width(inner_w);
+                            ui.set_max_width(inner_w);
                             ui.set_min_height(124.0);
 
                             // Eyebrow + Drive Count Pill + % Used Pill
@@ -964,7 +970,8 @@ impl BeeCleanerApp {
                                         );
                                     });
 
-                                ui.with_layout(
+                                ui.allocate_ui_with_layout(
+                                    Vec2::new((inner_w - 250.0).max(80.0), 22.0),
                                     egui::Layout::right_to_left(egui::Align::Center),
                                     |ui| {
                                         Frame::new()
@@ -987,7 +994,10 @@ impl BeeCleanerApp {
 
                             // Main Capacity Row: Giant "5.00 TB" on left + Structured Used / Free blocks on right
                             ui.horizontal(|ui| {
-                                ui.vertical(|ui| {
+                                ui.allocate_ui_with_layout(
+                                    Vec2::new(inner_w * 0.40, 56.0),
+                                    egui::Layout::top_down(egui::Align::Min),
+                                    |ui| {
                                     ui.spacing_mut().item_spacing.y = 1.0;
                                     ui.label(
                                         RichText::new(format_bytes(total_storage))
@@ -1001,7 +1011,8 @@ impl BeeCleanerApp {
                                     );
                                 });
 
-                                ui.with_layout(
+                                ui.allocate_ui_with_layout(
+                                    Vec2::new(inner_w * 0.56, 56.0),
                                     egui::Layout::right_to_left(egui::Align::Center),
                                     |ui| {
                                         // Free block
@@ -1139,9 +1150,15 @@ impl BeeCleanerApp {
                     });
 
                     // RIGHT HERO CARD: Potential Cleanup Summary
-                    ui.allocate_ui(Vec2::new(clean_w, 152.0), |ui| {
+                    ui.allocate_ui_with_layout(
+                        Vec2::new(clean_w, 152.0),
+                        egui::Layout::top_down(egui::Align::Min),
+                        |ui| {
+                        ui.set_max_width(clean_w);
                         frosted_card(ui, p, |ui| {
-                            ui.set_width(ui.available_width());
+                            let c_inner = (clean_w - 36.0).max(120.0);
+                            ui.set_width(c_inner);
+                            ui.set_max_width(c_inner);
                             ui.set_min_height(124.0);
 
                             ui.label(
