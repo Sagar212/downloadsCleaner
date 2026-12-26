@@ -1,8 +1,8 @@
 [package]
-name = "glass-clean"
-version = "1.0.0"
+name = "BeeCleaner"
+version = "1.0.1"
 edition = "2021"
-description = "Lightweight glassmorphism Windows folder cleaner and file sorter"
+description = "BeeCleaner - Minimal high-speed Windows folder sorter, cleaner, and disk video analyzer"
 
 [dependencies]
 eframe = "0.31"

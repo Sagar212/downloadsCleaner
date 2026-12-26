@@ -1,5 +1,6 @@
 /target
 /dist
 Cargo.lock
+beecleaner.config.json
 glass-clean.config.json
 *.pdb

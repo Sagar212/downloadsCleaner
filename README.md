@@ -1,26 +1,19 @@
-# GlassClean v1.0.0
+# BeeCleaner
 
-A lightweight, pure-Rust Windows desktop app with a **White Glass & Black Glass** design (Windows 11 DWM Acrylic blur + frosted specular glass panels + native Segoe UI typography) that sorts and moves files and folders into clean parent categories.
+Minimal, high-speed Windows folder sorter, deep cleaner, and multi-drive video space analyzer written in pure Rust.
 
 ## Features
-- **White Glass & Black Glass Themes**: Live segmented theme switcher in the header with high-contrast dark slate ink on Frosted White Glass and crisp ice-white ink on Smoked Black Glass, synced with Windows 11 DWM Acrylic backdrop.
-- **Auto-Pick or Default Folder**: Uses your saved default folder, or automatically picks the folder where `glass-clean.exe` is kept when no default is set.
-- **Smart Categorization**: Organizes files into `Images`, `Videos`, `Audio`, `Documents`, `Archives`, `Programs`, `Code`, and `Others` (optionally grouped into `Category\ext\`), and moves non-category folders into `Folders\`.
-- **Safe by Default**:
-  - Live preview before moving anything
-  - Skips `glass-clean.exe` and `glass-clean.config.json`
-  - Auto-renames on collision (never overwrites)
-  - One-click **Undo Last Sort**
+- **Minimal Black Glass & White Glass UI**: Neutral smoked obsidian glass and frosted daylight glass synced with Windows 11 DWM Acrylic, toggled via a minimal **Sun / Crescent Moon** symbol (no cluttered labels).
+- **Smart Folder Sorter (`Sort`)**: Auto-picks the directory where `BeeCleaner.exe` is kept (or your pinned default folder), sorts files & subfolders into clean parent categories, and supports 1-click **Undo**.
+- **Sorted Category Size Analyzer (`Sizes`)**: Multi-threaded recursive size calculation of all sorted category folders (`Videos`, `Archives`, `Images`, `Documents`, etc.) with proportional usage bars and 1-click Explorer open.
+- **Deep Folder Cleaner (`Clean`)** *(inspired by open-source Rust tools Czkawka & dua-cli)*:
+  - **3-Stage Exact Duplicate Finder**: Instant size grouping → 8 KB head/tail fast fingerprint → 128-bit streaming content hash; safely removes duplicate copies while preserving originals.
+  - **Temp & Junk Cleaner**: Sweeps `.tmp`, `.crdownload`, `.part`, `.bak`, `Thumbs.db`, `.DS_Store`, and broken 0-byte files.
+  - **Empty Folder Sweeper** & **Top 50 Space Hogs (Largest Files)**.
+- **On-Demand Disk Video Locator (`Videos`)**: Lock-free multi-threaded drive scanner using Win32 directory-entry metadata (`0` extra file-open syscalls) to calculate where video files are stored and total video sizes per drive and per folder on demand.
+- **Auto-Version Bump, Custom Icon & Authenticode Signing**: `deploy.ps1` auto-increments the semantic version in `Cargo.toml`, embeds the custom multi-DPI **BeeCleaner** `.ico` & Windows PE `VERSIONINFO` via `build.rs`, signs `BeeCleaner.exe` with an Authenticode certificate, and packages a release `.zip`.
 
-## Build & Deploy
+## Build, Sign & Deploy
 ```powershell
 .\deploy.ps1 -DeployTo "$env:USERPROFILE\Downloads" -Launch
 ```
-
-Or build manually:
-```powershell
-cargo test
-cargo build --release
-```
-
-The standalone executable is packaged at `dist\GlassClean-v1.0.0-win64\glass-clean.exe`.

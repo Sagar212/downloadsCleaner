@@ -2,7 +2,8 @@ use serde::{Deserialize, Serialize};
 use std::fs;
 use std::path::{Path, PathBuf};
 
-pub const CONFIG_FILE_NAME: &str = "glass-clean.config.json";
+pub const CONFIG_FILE_NAME: &str = "beecleaner.config.json";
+const LEGACY_CONFIG_FILE_NAME: &str = "glass-clean.config.json";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 pub enum GlassTheme {
@@ -13,7 +14,7 @@ pub enum GlassTheme {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AppConfig {
-    /// Optional user-selected default folder. If None, uses the folder where the executable is kept.
+    /// Optional user-selected default folder. If None, uses the folder where BeeCleaner.exe is kept.
     pub default_folder: Option<PathBuf>,
     /// Put files into Category\ext\ (true) or flat Category\ (false).
     pub group_by_extension_subfolder: bool,
@@ -30,7 +31,7 @@ impl Default for AppConfig {
             default_folder: None,
             group_by_extension_subfolder: true,
             organize_subfolders: true,
-            theme: GlassTheme::WhiteGlass,
+            theme: GlassTheme::BlackGlass,
         }
     }
 }
@@ -54,6 +55,12 @@ impl AppConfig {
                 return cfg;
             }
         }
+        let legacy = Self::exe_dir().join(LEGACY_CONFIG_FILE_NAME);
+        if let Ok(raw) = fs::read_to_string(&legacy) {
+            if let Ok(cfg) = serde_json::from_str::<Self>(&raw) {
+                return cfg;
+            }
+        }
         Self::default()
     }
 
@@ -64,9 +71,6 @@ impl AppConfig {
         fs::write(&path, json).map_err(|e| format!("Failed to write {}: {e}", path.display()))
     }
 
-    /// Returns the active target directory:
-    /// 1. Configured `default_folder` if set and exists
-    /// 2. Otherwise the directory where the executable is kept
     pub fn resolve_target_dir(&self) -> (PathBuf, bool) {
         if let Some(ref dir) = self.default_folder {
             if dir.is_dir() {
@@ -80,7 +84,11 @@ impl AppConfig {
         let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
             return false;
         };
-        if name.eq_ignore_ascii_case(CONFIG_FILE_NAME) {
+        if name.eq_ignore_ascii_case(CONFIG_FILE_NAME)
+            || name.eq_ignore_ascii_case(LEGACY_CONFIG_FILE_NAME)
+            || name.eq_ignore_ascii_case("BeeCleaner.exe")
+            || name.eq_ignore_ascii_case("glass-clean.exe")
+        {
             return true;
         }
         if let Ok(exe) = std::env::current_exe() {

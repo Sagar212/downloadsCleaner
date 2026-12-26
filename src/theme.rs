@@ -3,6 +3,7 @@ use eframe::egui::{
     self, Align2, Color32, CornerRadius, FontData, FontDefinitions, FontFamily, FontId, Frame,
     Margin, Pos2, Rect, Response, Sense, Shadow, Stroke, StrokeKind, Ui, Vec2,
 };
+use std::f32::consts::TAU;
 use std::fs;
 use std::sync::Arc;
 
@@ -10,9 +11,7 @@ use std::sync::Arc;
 pub struct GlassPalette {
     pub is_white: bool,
     pub backdrop_fill: Color32,
-    pub orb_primary: Color32,
-    pub orb_secondary: Color32,
-    pub orb_tertiary: Color32,
+    pub ambient_glow: Color32,
 
     pub card_fill: Color32,
     pub card_border: Color32,
@@ -26,8 +25,9 @@ pub struct GlassPalette {
     pub text_primary: Color32,
     pub text_secondary: Color32,
     pub text_muted: Color32,
-    pub text_accent: Color32,
-    pub text_on_cta: Color32,
+    pub accent: Color32,
+    pub accent_soft_fill: Color32,
+    pub accent_border: Color32,
 
     pub btn_fill: Color32,
     pub btn_hover_fill: Color32,
@@ -42,15 +42,12 @@ pub struct GlassPalette {
     pub cta_hover_fill: Color32,
     pub cta_active_fill: Color32,
     pub cta_border: Color32,
+    pub cta_text: Color32,
 
     pub switch_on_fill: Color32,
     pub switch_off_fill: Color32,
     pub switch_off_border: Color32,
     pub switch_knob: Color32,
-
-    pub badge_fill: Color32,
-    pub badge_border: Color32,
-    pub badge_text: Color32,
 
     pub success_text: Color32,
     pub danger_text: Color32,
@@ -64,220 +61,109 @@ impl GlassPalette {
         }
     }
 
-    /// Frosted Pearl / Daylight White Glass with deep high-contrast slate typography
+    /// Minimal Frosted Daylight White Glass
     pub fn white_glass() -> Self {
         Self {
             is_white: true,
-            backdrop_fill: Color32::from_rgba_unmultiplied(238, 244, 252, 182),
-            orb_primary: Color32::from_rgba_unmultiplied(56, 189, 248, 34),
-            orb_secondary: Color32::from_rgba_unmultiplied(139, 92, 246, 26),
-            orb_tertiary: Color32::from_rgba_unmultiplied(20, 184, 166, 24),
+            backdrop_fill: Color32::from_rgba_unmultiplied(245, 246, 248, 196),
+            ambient_glow: Color32::from_rgba_unmultiplied(245, 158, 11, 18),
 
-            card_fill: Color32::from_rgba_unmultiplied(255, 255, 255, 198),
-            card_border: Color32::from_rgba_unmultiplied(15, 23, 42, 26),
-            card_specular: Color32::from_rgba_unmultiplied(255, 255, 255, 245),
+            card_fill: Color32::from_rgba_unmultiplied(255, 255, 255, 214),
+            card_border: Color32::from_rgba_unmultiplied(24, 24, 27, 20),
+            card_specular: Color32::from_rgba_unmultiplied(255, 255, 255, 250),
             card_shadow: Shadow {
-                offset: [0, 6],
-                blur: 18,
+                offset: [0, 4],
+                blur: 14,
                 spread: 0,
-                color: Color32::from_rgba_unmultiplied(15, 23, 42, 18),
+                color: Color32::from_rgba_unmultiplied(15, 23, 42, 14),
             },
 
-            well_fill: Color32::from_rgba_unmultiplied(241, 245, 251, 205),
-            well_border: Color32::from_rgba_unmultiplied(100, 116, 139, 46),
+            well_fill: Color32::from_rgba_unmultiplied(240, 242, 245, 210),
+            well_border: Color32::from_rgba_unmultiplied(24, 24, 27, 20),
             row_alt_fill: Color32::from_rgba_unmultiplied(255, 255, 255, 150),
 
-            // Deep high-contrast dark ink on frosted white glass
-            text_primary: Color32::from_rgb(15, 23, 42),    // #0F172A
-            text_secondary: Color32::from_rgb(51, 65, 85),  // #334155
-            text_muted: Color32::from_rgb(82, 98, 122),     // Crisp Slate
-            text_accent: Color32::from_rgb(3, 105, 161),    // #0369A1 Deep Ocean
-            text_on_cta: Color32::from_rgb(255, 255, 255),
+            text_primary: Color32::from_rgb(17, 24, 39),    // #111827 Crisp Charcoal
+            text_secondary: Color32::from_rgb(63, 63, 70),  // #3F3F46 Zinc 700
+            text_muted: Color32::from_rgb(113, 113, 122),   // #71717A Zinc 500
+            accent: Color32::from_rgb(180, 83, 9),          // #B45309 Deep Honey Amber
+            accent_soft_fill: Color32::from_rgba_unmultiplied(245, 158, 11, 26),
+            accent_border: Color32::from_rgba_unmultiplied(217, 119, 6, 90),
 
-            btn_fill: Color32::from_rgba_unmultiplied(255, 255, 255, 224),
-            btn_hover_fill: Color32::from_rgba_unmultiplied(255, 255, 255, 250),
-            btn_active_fill: Color32::from_rgba_unmultiplied(226, 235, 248, 245),
-            btn_border: Color32::from_rgba_unmultiplied(100, 116, 139, 72),
-            btn_hover_border: Color32::from_rgba_unmultiplied(37, 99, 235, 155),
-            btn_text: Color32::from_rgb(15, 23, 42),
-            btn_disabled_fill: Color32::from_rgba_unmultiplied(226, 232, 240, 145),
-            btn_disabled_text: Color32::from_rgb(148, 163, 184),
+            btn_fill: Color32::from_rgba_unmultiplied(255, 255, 255, 228),
+            btn_hover_fill: Color32::from_rgba_unmultiplied(255, 255, 255, 255),
+            btn_active_fill: Color32::from_rgba_unmultiplied(228, 228, 231, 240),
+            btn_border: Color32::from_rgba_unmultiplied(24, 24, 27, 30),
+            btn_hover_border: Color32::from_rgba_unmultiplied(24, 24, 27, 75),
+            btn_text: Color32::from_rgb(24, 24, 27),
+            btn_disabled_fill: Color32::from_rgba_unmultiplied(228, 228, 231, 130),
+            btn_disabled_text: Color32::from_rgb(161, 161, 170),
 
-            cta_fill: Color32::from_rgb(37, 99, 235),       // #2563EB Royal Sapphire
-            cta_hover_fill: Color32::from_rgb(29, 78, 216), // #1D4ED8
-            cta_active_fill: Color32::from_rgb(30, 64, 175),
-            cta_border: Color32::from_rgba_unmultiplied(147, 197, 253, 190),
+            cta_fill: Color32::from_rgb(24, 24, 27),        // #18181B Minimal Obsidian Pill
+            cta_hover_fill: Color32::from_rgb(39, 39, 42),  // #27272A
+            cta_active_fill: Color32::from_rgb(9, 9, 11),
+            cta_border: Color32::from_rgba_unmultiplied(245, 158, 11, 140),
+            cta_text: Color32::from_rgb(255, 255, 255),
 
-            switch_on_fill: Color32::from_rgb(37, 99, 235),
-            switch_off_fill: Color32::from_rgba_unmultiplied(203, 213, 225, 215),
-            switch_off_border: Color32::from_rgba_unmultiplied(100, 116, 139, 85),
+            switch_on_fill: Color32::from_rgb(217, 119, 6),
+            switch_off_fill: Color32::from_rgba_unmultiplied(212, 212, 216, 220),
+            switch_off_border: Color32::from_rgba_unmultiplied(24, 24, 27, 35),
             switch_knob: Color32::from_rgb(255, 255, 255),
 
-            badge_fill: Color32::from_rgba_unmultiplied(14, 165, 233, 26),
-            badge_border: Color32::from_rgba_unmultiplied(2, 132, 199, 95),
-            badge_text: Color32::from_rgb(3, 105, 161),
-
-            success_text: Color32::from_rgb(4, 120, 87),
-            danger_text: Color32::from_rgb(185, 28, 28),
+            success_text: Color32::from_rgb(5, 150, 105),
+            danger_text: Color32::from_rgb(220, 38, 38),
         }
     }
 
-    /// Smoked Obsidian / Midnight Black Glass with crisp ice-white typography
+    /// True Minimal Smoked Black Glass (Neutral Obsidian — zero blue wash!)
     pub fn black_glass() -> Self {
         Self {
             is_white: false,
-            backdrop_fill: Color32::from_rgba_unmultiplied(10, 14, 24, 184),
-            orb_primary: Color32::from_rgba_unmultiplied(14, 165, 233, 30),
-            orb_secondary: Color32::from_rgba_unmultiplied(139, 92, 246, 24),
-            orb_tertiary: Color32::from_rgba_unmultiplied(16, 185, 129, 18),
+            backdrop_fill: Color32::from_rgba_unmultiplied(9, 9, 11, 200),
+            ambient_glow: Color32::from_rgba_unmultiplied(245, 158, 11, 14),
 
-            card_fill: Color32::from_rgba_unmultiplied(22, 30, 48, 174),
-            card_border: Color32::from_rgba_unmultiplied(255, 255, 255, 34),
-            card_specular: Color32::from_rgba_unmultiplied(255, 255, 255, 76),
+            card_fill: Color32::from_rgba_unmultiplied(20, 20, 23, 188),
+            card_border: Color32::from_rgba_unmultiplied(255, 255, 255, 22),
+            card_specular: Color32::from_rgba_unmultiplied(255, 255, 255, 46),
             card_shadow: Shadow {
                 offset: [0, 8],
-                blur: 22,
+                blur: 20,
                 spread: 0,
-                color: Color32::from_rgba_unmultiplied(0, 0, 0, 105),
+                color: Color32::from_rgba_unmultiplied(0, 0, 0, 130),
             },
 
-            well_fill: Color32::from_rgba_unmultiplied(9, 13, 22, 178),
-            well_border: Color32::from_rgba_unmultiplied(255, 255, 255, 26),
-            row_alt_fill: Color32::from_rgba_unmultiplied(255, 255, 255, 10),
+            well_fill: Color32::from_rgba_unmultiplied(11, 11, 13, 205),
+            well_border: Color32::from_rgba_unmultiplied(255, 255, 255, 16),
+            row_alt_fill: Color32::from_rgba_unmultiplied(255, 255, 255, 8),
 
-            // Luminous high-contrast light ink on smoked black glass
-            text_primary: Color32::from_rgb(248, 250, 252),   // #F8FAFC Pure Ice White
-            text_secondary: Color32::from_rgb(218, 227, 238), // Crisp Silver
-            text_muted: Color32::from_rgb(148, 163, 184),     // #94A3B8 Cool Slate
-            text_accent: Color32::from_rgb(56, 189, 248),     // #38BDF8 Sky Glow
-            text_on_cta: Color32::from_rgb(255, 255, 255),
+            text_primary: Color32::from_rgb(250, 250, 250),   // #FAFAFA Crisp Pure White
+            text_secondary: Color32::from_rgb(212, 212, 216), // #D4D4D8 Zinc 300
+            text_muted: Color32::from_rgb(142, 142, 152),     // Neutral Zinc 400
+            accent: Color32::from_rgb(251, 191, 36),          // #FBBF24 Warm Honey Gold
+            accent_soft_fill: Color32::from_rgba_unmultiplied(245, 158, 11, 24),
+            accent_border: Color32::from_rgba_unmultiplied(251, 191, 36, 90),
 
-            btn_fill: Color32::from_rgba_unmultiplied(255, 255, 255, 22),
-            btn_hover_fill: Color32::from_rgba_unmultiplied(255, 255, 255, 40),
-            btn_active_fill: Color32::from_rgba_unmultiplied(56, 189, 248, 52),
-            btn_border: Color32::from_rgba_unmultiplied(255, 255, 255, 46),
-            btn_hover_border: Color32::from_rgba_unmultiplied(125, 211, 252, 150),
-            btn_text: Color32::from_rgb(241, 245, 249),
-            btn_disabled_fill: Color32::from_rgba_unmultiplied(255, 255, 255, 10),
-            btn_disabled_text: Color32::from_rgb(100, 116, 139),
+            btn_fill: Color32::from_rgba_unmultiplied(255, 255, 255, 16),
+            btn_hover_fill: Color32::from_rgba_unmultiplied(255, 255, 255, 30),
+            btn_active_fill: Color32::from_rgba_unmultiplied(255, 255, 255, 42),
+            btn_border: Color32::from_rgba_unmultiplied(255, 255, 255, 28),
+            btn_hover_border: Color32::from_rgba_unmultiplied(255, 255, 255, 68),
+            btn_text: Color32::from_rgb(244, 244, 245),
+            btn_disabled_fill: Color32::from_rgba_unmultiplied(255, 255, 255, 8),
+            btn_disabled_text: Color32::from_rgb(95, 95, 105),
 
-            cta_fill: Color32::from_rgb(2, 132, 199),        // #0284C7 Cyan Sapphire
-            cta_hover_fill: Color32::from_rgb(14, 165, 233), // #0EA5E9
-            cta_active_fill: Color32::from_rgb(3, 105, 161),
-            cta_border: Color32::from_rgba_unmultiplied(125, 211, 252, 175),
+            cta_fill: Color32::from_rgb(245, 158, 11),        // #F59E0B Bee Honey Gold
+            cta_hover_fill: Color32::from_rgb(251, 191, 36),  // #FBBF24
+            cta_active_fill: Color32::from_rgb(217, 119, 6),
+            cta_border: Color32::from_rgba_unmultiplied(254, 243, 199, 170),
+            cta_text: Color32::from_rgb(10, 10, 12),          // Crisp Obsidian Ink on Gold!
 
-            switch_on_fill: Color32::from_rgb(14, 165, 233),
-            switch_off_fill: Color32::from_rgba_unmultiplied(255, 255, 255, 26),
-            switch_off_border: Color32::from_rgba_unmultiplied(255, 255, 255, 48),
-            switch_knob: Color32::from_rgb(248, 250, 252),
-
-            badge_fill: Color32::from_rgba_unmultiplied(56, 189, 248, 28),
-            badge_border: Color32::from_rgba_unmultiplied(125, 211, 252, 105),
-            badge_text: Color32::from_rgb(186, 230, 253),
+            switch_on_fill: Color32::from_rgb(245, 158, 11),
+            switch_off_fill: Color32::from_rgba_unmultiplied(255, 255, 255, 22),
+            switch_off_border: Color32::from_rgba_unmultiplied(255, 255, 255, 36),
+            switch_knob: Color32::from_rgb(250, 250, 250),
 
             success_text: Color32::from_rgb(52, 211, 153),
             danger_text: Color32::from_rgb(248, 113, 113),
-        }
-    }
-
-    /// Returns `(text_color, fill_color, border_color)` tuned for legibility on the active glass theme
-    pub fn category_style(&self, cat: &str) -> (Color32, Color32, Color32) {
-        if self.is_white {
-            match cat {
-                "Images" => (
-                    Color32::from_rgb(3, 105, 161),
-                    Color32::from_rgba_unmultiplied(14, 165, 233, 28),
-                    Color32::from_rgba_unmultiplied(2, 132, 199, 95),
-                ),
-                "Videos" => (
-                    Color32::from_rgb(109, 40, 217),
-                    Color32::from_rgba_unmultiplied(139, 92, 246, 26),
-                    Color32::from_rgba_unmultiplied(124, 58, 237, 95),
-                ),
-                "Audio" => (
-                    Color32::from_rgb(190, 24, 93),
-                    Color32::from_rgba_unmultiplied(236, 72, 153, 24),
-                    Color32::from_rgba_unmultiplied(219, 39, 119, 95),
-                ),
-                "Documents" => (
-                    Color32::from_rgb(4, 120, 87),
-                    Color32::from_rgba_unmultiplied(16, 185, 129, 26),
-                    Color32::from_rgba_unmultiplied(5, 150, 105, 95),
-                ),
-                "Archives" => (
-                    Color32::from_rgb(180, 83, 9),
-                    Color32::from_rgba_unmultiplied(245, 158, 11, 28),
-                    Color32::from_rgba_unmultiplied(217, 119, 6, 95),
-                ),
-                "Programs" => (
-                    Color32::from_rgb(194, 65, 12),
-                    Color32::from_rgba_unmultiplied(249, 115, 22, 26),
-                    Color32::from_rgba_unmultiplied(234, 88, 12, 95),
-                ),
-                "Code" => (
-                    Color32::from_rgb(29, 78, 216),
-                    Color32::from_rgba_unmultiplied(59, 130, 246, 26),
-                    Color32::from_rgba_unmultiplied(37, 99, 235, 95),
-                ),
-                "Folders" => (
-                    Color32::from_rgb(67, 56, 202),
-                    Color32::from_rgba_unmultiplied(99, 102, 241, 26),
-                    Color32::from_rgba_unmultiplied(79, 70, 229, 95),
-                ),
-                _ => (
-                    Color32::from_rgb(51, 65, 85),
-                    Color32::from_rgba_unmultiplied(100, 116, 139, 26),
-                    Color32::from_rgba_unmultiplied(71, 85, 105, 90),
-                ),
-            }
-        } else {
-            match cat {
-                "Images" => (
-                    Color32::from_rgb(125, 211, 252),
-                    Color32::from_rgba_unmultiplied(14, 165, 233, 32),
-                    Color32::from_rgba_unmultiplied(56, 189, 248, 105),
-                ),
-                "Videos" => (
-                    Color32::from_rgb(196, 181, 253),
-                    Color32::from_rgba_unmultiplied(139, 92, 246, 32),
-                    Color32::from_rgba_unmultiplied(167, 139, 250, 105),
-                ),
-                "Audio" => (
-                    Color32::from_rgb(249, 168, 212),
-                    Color32::from_rgba_unmultiplied(236, 72, 153, 30),
-                    Color32::from_rgba_unmultiplied(244, 114, 182, 105),
-                ),
-                "Documents" => (
-                    Color32::from_rgb(110, 231, 183),
-                    Color32::from_rgba_unmultiplied(16, 185, 129, 30),
-                    Color32::from_rgba_unmultiplied(52, 211, 153, 105),
-                ),
-                "Archives" => (
-                    Color32::from_rgb(253, 224, 71),
-                    Color32::from_rgba_unmultiplied(245, 158, 11, 30),
-                    Color32::from_rgba_unmultiplied(251, 191, 36, 105),
-                ),
-                "Programs" => (
-                    Color32::from_rgb(253, 186, 116),
-                    Color32::from_rgba_unmultiplied(249, 115, 22, 30),
-                    Color32::from_rgba_unmultiplied(251, 146, 60, 105),
-                ),
-                "Code" => (
-                    Color32::from_rgb(147, 197, 253),
-                    Color32::from_rgba_unmultiplied(59, 130, 246, 32),
-                    Color32::from_rgba_unmultiplied(96, 165, 250, 105),
-                ),
-                "Folders" => (
-                    Color32::from_rgb(165, 180, 252),
-                    Color32::from_rgba_unmultiplied(99, 102, 241, 32),
-                    Color32::from_rgba_unmultiplied(129, 140, 248, 105),
-                ),
-                _ => (
-                    Color32::from_rgb(226, 232, 240),
-                    Color32::from_rgba_unmultiplied(148, 163, 184, 28),
-                    Color32::from_rgba_unmultiplied(148, 163, 184, 95),
-                ),
-            }
         }
     }
 }
@@ -294,7 +180,6 @@ pub fn mono_font(size: f32) -> FontId {
     FontId::new(size, FontFamily::Monospace)
 }
 
-/// Loads crisp native Windows 11 Segoe UI, Segoe UI Semibold, and Consolas fonts
 pub fn install_windows_fonts(ctx: &egui::Context) {
     let mut fonts = FontDefinitions::default();
     let mut loaded_semibold = false;
@@ -375,42 +260,150 @@ pub fn apply_egui_visuals(ctx: &egui::Context, theme: GlassTheme) {
 
     let mut style = (*ctx.style()).clone();
     style.spacing.item_spacing = Vec2::new(8.0, 8.0);
-    style.spacing.scroll.bar_width = 7.0;
+    style.spacing.scroll.bar_width = 6.0;
     style.visuals = visuals;
     ctx.set_style(style);
 }
 
-/// Paints soft ambient glass refraction orbs behind all frosted cards
-pub fn paint_ambient_glass_backdrop(ui: &Ui, rect: Rect, p: &GlassPalette) {
+pub fn paint_minimal_glass_backdrop(ui: &Ui, rect: Rect, p: &GlassPalette) {
     let painter = ui.painter();
     painter.rect_filled(rect, CornerRadius::ZERO, p.backdrop_fill);
 
-    // Layered soft circles to simulate ambient light refraction through frosted glass
-    let top_left = Pos2::new(rect.left() + 90.0, rect.top() + 55.0);
-    for (r, alpha_div) in [(220.0_f32, 3_u8), (150.0_f32, 2_u8), (85.0_f32, 1_u8)] {
-        let c = scale_alpha(p.orb_primary, alpha_div);
-        painter.circle_filled(top_left, r, c);
-    }
-
-    let top_right = Pos2::new(rect.right() - 80.0, rect.top() + 110.0);
-    for (r, alpha_div) in [(210.0_f32, 3_u8), (140.0_f32, 2_u8)] {
-        let c = scale_alpha(p.orb_secondary, alpha_div);
-        painter.circle_filled(top_right, r, c);
-    }
-
-    let bottom_right = Pos2::new(rect.right() - 140.0, rect.bottom() - 70.0);
-    for (r, alpha_div) in [(230.0_f32, 3_u8), (145.0_f32, 2_u8)] {
-        let c = scale_alpha(p.orb_tertiary, alpha_div);
-        painter.circle_filled(bottom_right, r, c);
+    // Subtle warm honey ambient corner glow (very minimal, keeps glass neutral)
+    let glow_pos = Pos2::new(rect.left() + 70.0, rect.top() + 36.0);
+    for (r, div) in [(180.0_f32, 3_u8), (110.0_f32, 2_u8)] {
+        let [cr, cg, cb, ca] = p.ambient_glow.to_srgba_unmultiplied();
+        painter.circle_filled(
+            glow_pos,
+            r,
+            Color32::from_rgba_unmultiplied(cr, cg, cb, ca / div),
+        );
     }
 }
 
-fn scale_alpha(c: Color32, div: u8) -> Color32 {
-    let [r, g, b, a] = c.to_srgba_unmultiplied();
-    Color32::from_rgba_unmultiplied(r, g, b, a / div.max(1))
+/// Paints the custom BeeCleaner hexagon-bee emblem
+pub fn paint_bee_logo(ui: &mut Ui, size: f32, p: &GlassPalette) {
+    let (rect, _) = ui.allocate_exact_size(Vec2::splat(size), Sense::hover());
+    let painter = ui.painter();
+    let c = rect.center();
+    let r = size * 0.46;
+
+    // Rounded obsidian/amber badge base
+    let bg = if p.is_white {
+        Color32::from_rgb(24, 24, 27)
+    } else {
+        Color32::from_rgba_unmultiplied(245, 158, 11, 32)
+    };
+    let border = Color32::from_rgba_unmultiplied(251, 191, 36, 150);
+    painter.rect(
+        rect,
+        CornerRadius::same(10),
+        bg,
+        Stroke::new(1.0_f32, border),
+        StrokeKind::Inside,
+    );
+
+    // Honeycomb hexagon outline
+    let hex: Vec<Pos2> = (0..6)
+        .map(|i| {
+            let angle = (i as f32) * (TAU / 6.0) - (TAU / 4.0);
+            Pos2::new(c.x + r * 0.72 * angle.cos(), c.y + r * 0.72 * angle.sin())
+        })
+        .collect();
+    painter.add(egui::Shape::closed_line(
+        hex,
+        Stroke::new(1.5_f32, Color32::from_rgb(251, 191, 36)),
+    ));
+
+    // Minimalist geometric bee core + stripes
+    painter.circle_filled(c, r * 0.30, Color32::from_rgb(251, 191, 36));
+    painter.line_segment(
+        [
+            Pos2::new(c.x - r * 0.22, c.y),
+            Pos2::new(c.x + r * 0.22, c.y),
+        ],
+        Stroke::new(1.6_f32, Color32::from_rgb(15, 15, 18)),
+    );
 }
 
-/// Renders a frosted glass card with elevation shadow, crisp hairline border, and top specular rim highlight
+/// Minimal icon-only Sun / Crescent Moon glass button (ZERO text labels!)
+pub fn sun_moon_icon_toggle(ui: &mut Ui, p: &GlassPalette, theme: &mut GlassTheme) -> bool {
+    let size = Vec2::splat(34.0);
+    let (rect, resp) = ui.allocate_exact_size(size, Sense::click());
+
+    if resp.hovered() {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+    }
+
+    let clicked = resp.clicked();
+    if clicked {
+        *theme = match *theme {
+            GlassTheme::WhiteGlass => GlassTheme::BlackGlass,
+            GlassTheme::BlackGlass => GlassTheme::WhiteGlass,
+        };
+    }
+
+    if ui.is_rect_visible(rect) {
+        let fill = if resp.is_pointer_button_down_on() {
+            p.btn_active_fill
+        } else if resp.hovered() {
+            p.btn_hover_fill
+        } else {
+            p.btn_fill
+        };
+        let border = if resp.hovered() {
+            p.btn_hover_border
+        } else {
+            p.btn_border
+        };
+
+        let painter = ui.painter();
+        painter.rect(
+            rect,
+            CornerRadius::same(17),
+            fill,
+            Stroke::new(1.0_f32, border),
+            StrokeKind::Inside,
+        );
+
+        let c = rect.center();
+        match *theme {
+            GlassTheme::BlackGlass => {
+                // Currently Night -> show crisp Sun icon (or night moon? Let's draw Sun to switch to light, or Moon representing current mode?
+                // Wait: showing Sun in WhiteGlass and Crescent Moon in BlackGlass — or Sun/Moon toggle!
+                // Let's draw a crisp Crescent Moon for BlackGlass (Night) and crisp Sun for WhiteGlass (Day) so the active symbol immediately reflects Night vs Sun!
+                paint_crescent_moon(painter, c, fill, Color32::from_rgb(251, 191, 36));
+            }
+            GlassTheme::WhiteGlass => {
+                paint_sun_symbol(painter, c, Color32::from_rgb(217, 119, 6));
+            }
+        }
+    }
+
+    clicked
+}
+
+fn paint_sun_symbol(painter: &egui::Painter, c: Pos2, col: Color32) {
+    painter.circle_filled(c, 4.2, col);
+    for i in 0..8 {
+        let a = (i as f32) * (TAU / 8.0);
+        let p1 = Pos2::new(c.x + 6.4 * a.cos(), c.y + 6.4 * a.sin());
+        let p2 = Pos2::new(c.x + 8.6 * a.cos(), c.y + 8.6 * a.sin());
+        painter.line_segment([p1, p2], Stroke::new(1.5_f32, col));
+    }
+}
+
+fn paint_crescent_moon(painter: &egui::Painter, c: Pos2, mask_bg: Color32, col: Color32) {
+    painter.circle_filled(c, 6.6, col);
+    // Cut out an offset circle using the button's background color to form a clean crescent
+    let mask_col = if mask_bg.a() < 200 {
+        Color32::from_rgb(24, 24, 28)
+    } else {
+        mask_bg
+    };
+    painter.circle_filled(Pos2::new(c.x + 2.9, c.y - 2.3), 5.6, mask_col);
+}
+
 pub fn glass_card<R>(
     ui: &mut Ui,
     p: &GlassPalette,
@@ -420,17 +413,16 @@ pub fn glass_card<R>(
         .fill(p.card_fill)
         .stroke(Stroke::new(1.0_f32, p.card_border))
         .shadow(p.card_shadow)
-        .corner_radius(CornerRadius::same(16))
-        .inner_margin(Margin::symmetric(18, 15))
+        .corner_radius(CornerRadius::same(14))
+        .inner_margin(Margin::symmetric(16, 13))
         .show(ui, inner_fn);
 
-    // Paint subtle top specular light edge across the card's upper rim
     let r = resp.response.rect;
-    if r.width() > 36.0 {
+    if r.width() > 32.0 {
         ui.painter().line_segment(
             [
-                Pos2::new(r.left() + 16.0, r.top() + 0.75),
-                Pos2::new(r.right() - 16.0, r.top() + 0.75),
+                Pos2::new(r.left() + 14.0, r.top() + 0.75),
+                Pos2::new(r.right() - 14.0, r.top() + 0.75),
             ],
             Stroke::new(1.0_f32, p.card_specular),
         );
@@ -438,7 +430,6 @@ pub fn glass_card<R>(
     resp
 }
 
-/// Custom secondary frosted glass pill/rounded button with proper typography & contrast
 pub fn glass_button(
     ui: &mut Ui,
     p: &GlassPalette,
@@ -446,13 +437,13 @@ pub fn glass_button(
     min_size: Vec2,
     enabled: bool,
 ) -> Response {
-    let font = semibold_font(12.5);
-    let text_galley = ui
+    let font = semibold_font(12.0);
+    let galley = ui
         .painter()
         .layout_no_wrap(label.to_owned(), font.clone(), p.btn_text);
     let desired = Vec2::new(
-        (text_galley.size().x + 26.0).max(min_size.x),
-        min_size.y.max(34.0),
+        (galley.size().x + 22.0).max(min_size.x),
+        min_size.y.max(31.0),
     );
 
     let sense = if enabled {
@@ -477,33 +468,20 @@ pub fn glass_button(
             (p.btn_fill, p.btn_border, p.btn_text)
         };
 
-        let painter = ui.painter();
-        painter.rect(
+        ui.painter().rect(
             rect,
-            CornerRadius::same(10),
+            CornerRadius::same(9),
             fill,
             Stroke::new(1.0_f32, border),
             StrokeKind::Inside,
         );
-
-        // Specular top sheen on active/enabled buttons
-        if enabled {
-            painter.line_segment(
-                [
-                    Pos2::new(rect.left() + 10.0, rect.top() + 1.0),
-                    Pos2::new(rect.right() - 10.0, rect.top() + 1.0),
-                ],
-                Stroke::new(1.0_f32, p.card_specular),
-            );
-        }
-
-        painter.text(rect.center(), Align2::CENTER_CENTER, label, font, text_col);
+        ui.painter()
+            .text(rect.center(), Align2::CENTER_CENTER, label, font, text_col);
     }
 
     resp
 }
 
-/// Primary vibrant CTA button ("Clean & Sort Now")
 pub fn primary_glass_cta(
     ui: &mut Ui,
     p: &GlassPalette,
@@ -511,13 +489,13 @@ pub fn primary_glass_cta(
     min_size: Vec2,
     enabled: bool,
 ) -> Response {
-    let font = semibold_font(13.5);
-    let text_galley = ui
+    let font = semibold_font(13.0);
+    let galley = ui
         .painter()
-        .layout_no_wrap(label.to_owned(), font.clone(), p.text_on_cta);
+        .layout_no_wrap(label.to_owned(), font.clone(), p.cta_text);
     let desired = Vec2::new(
-        (text_galley.size().x + 34.0).max(min_size.x),
-        min_size.y.max(38.0),
+        (galley.size().x + 28.0).max(min_size.x),
+        min_size.y.max(35.0),
     );
 
     let sense = if enabled {
@@ -535,46 +513,31 @@ pub fn primary_glass_cta(
         let (fill, border, text_col) = if !enabled {
             (p.btn_disabled_fill, p.card_border, p.btn_disabled_text)
         } else if resp.is_pointer_button_down_on() {
-            (p.cta_active_fill, p.cta_border, p.text_on_cta)
+            (p.cta_active_fill, p.cta_border, p.cta_text)
         } else if resp.hovered() {
-            (p.cta_hover_fill, p.cta_border, p.text_on_cta)
+            (p.cta_hover_fill, p.cta_border, p.cta_text)
         } else {
-            (p.cta_fill, p.cta_border, p.text_on_cta)
+            (p.cta_fill, p.cta_border, p.cta_text)
         };
 
-        let painter = ui.painter();
-        painter.rect(
+        ui.painter().rect(
             rect,
-            CornerRadius::same(11),
+            CornerRadius::same(10),
             fill,
             Stroke::new(1.0_f32, border),
             StrokeKind::Inside,
         );
-
-        if enabled {
-            painter.line_segment(
-                [
-                    Pos2::new(rect.left() + 11.0, rect.top() + 1.0),
-                    Pos2::new(rect.right() - 11.0, rect.top() + 1.0),
-                ],
-                Stroke::new(
-                    1.0_f32,
-                    Color32::from_rgba_unmultiplied(255, 255, 255, 130),
-                ),
-            );
-        }
-
-        painter.text(rect.center(), Align2::CENTER_CENTER, label, font, text_col);
+        ui.painter()
+            .text(rect.center(), Align2::CENTER_CENTER, label, font, text_col);
     }
 
     resp
 }
 
-/// Modern iOS / Windows 11 Fluent pill toggle switch with crisp label
 pub fn glass_toggle_switch(ui: &mut Ui, p: &GlassPalette, on: &mut bool, label: &str) -> bool {
     let mut changed = false;
     ui.horizontal(|ui| {
-        let switch_size = Vec2::new(38.0, 21.0);
+        let switch_size = Vec2::new(34.0, 19.0);
         let (rect, resp) = ui.allocate_exact_size(switch_size, Sense::click());
         if resp.hovered() {
             ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
@@ -590,7 +553,7 @@ pub fn glass_toggle_switch(ui: &mut Ui, p: &GlassPalette, on: &mut bool, label: 
 
         let track_fill = lerp_color(p.switch_off_fill, p.switch_on_fill, anim);
         let border_col = if *on {
-            p.cta_border
+            p.accent_border
         } else {
             p.switch_off_border
         };
@@ -604,119 +567,28 @@ pub fn glass_toggle_switch(ui: &mut Ui, p: &GlassPalette, on: &mut bool, label: 
         );
 
         let knob_x = egui::lerp((rect.left() + radius)..=(rect.right() - radius), anim);
-        let knob_center = Pos2::new(knob_x, rect.center().y);
-        painter.circle_filled(knob_center, radius - 3.2, p.switch_knob);
+        painter.circle_filled(
+            Pos2::new(knob_x, rect.center().y),
+            radius - 3.0,
+            p.switch_knob,
+        );
 
-        let lbl_resp = ui.add(
+        let lbl = ui.add(
             egui::Label::new(
                 egui::RichText::new(label)
-                    .font(regular_font(12.5))
+                    .font(regular_font(12.0))
                     .color(p.text_secondary),
             )
             .sense(Sense::click()),
         );
-        if lbl_resp.hovered() {
+        if lbl.hovered() {
             ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
         }
-        if lbl_resp.clicked() {
+        if lbl.clicked() {
             *on = !*on;
             changed = true;
         }
     });
-    changed
-}
-
-/// Segmented White Glass / Black Glass switcher pill in the header
-pub fn segmented_theme_switcher(
-    ui: &mut Ui,
-    p: &GlassPalette,
-    current: &mut GlassTheme,
-) -> bool {
-    let mut changed = false;
-    Frame::new()
-        .fill(p.well_fill)
-        .stroke(Stroke::new(1.0_f32, p.well_border))
-        .corner_radius(CornerRadius::same(12))
-        .inner_margin(Margin::same(3))
-        .show(ui, |ui| {
-            ui.spacing_mut().item_spacing = Vec2::new(4.0, 0.0);
-            ui.horizontal(|ui| {
-                for (theme_opt, title) in [
-                    (GlassTheme::WhiteGlass, "White Glass"),
-                    (GlassTheme::BlackGlass, "Black Glass"),
-                ] {
-                    let selected = *current == theme_opt;
-                    let font = semibold_font(12.0);
-                    let galley =
-                        ui.painter()
-                            .layout_no_wrap(title.to_owned(), font.clone(), p.text_primary);
-                    let size = Vec2::new(galley.size().x + 22.0, 27.0);
-                    let (rect, resp) = ui.allocate_exact_size(size, Sense::click());
-
-                    if resp.hovered() {
-                        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
-                    }
-                    if resp.clicked() && !selected {
-                        *current = theme_opt;
-                        changed = true;
-                    }
-
-                    let painter = ui.painter();
-                    if selected {
-                        let active_fill = if p.is_white {
-                            Color32::from_rgb(255, 255, 255)
-                        } else {
-                            Color32::from_rgba_unmultiplied(56, 189, 248, 42)
-                        };
-                        let active_border = if p.is_white {
-                            Color32::from_rgba_unmultiplied(15, 23, 42, 28)
-                        } else {
-                            Color32::from_rgba_unmultiplied(125, 211, 252, 130)
-                        };
-                        painter.rect(
-                            rect,
-                            CornerRadius::same(9),
-                            active_fill,
-                            Stroke::new(1.0_f32, active_border),
-                            StrokeKind::Inside,
-                        );
-                    } else if resp.hovered() {
-                        painter.rect_filled(rect, CornerRadius::same(9), p.btn_hover_fill);
-                    }
-
-                    let text_col = if selected {
-                        if p.is_white {
-                            p.text_primary
-                        } else {
-                            Color32::from_rgb(186, 230, 253)
-                        }
-                    } else {
-                        p.text_muted
-                    };
-
-                    // Small circular glass indicator dot next to theme label
-                    let dot_center = Pos2::new(rect.left() + 11.0, rect.center().y);
-                    let dot_col = match theme_opt {
-                        GlassTheme::WhiteGlass => Color32::from_rgb(248, 250, 252),
-                        GlassTheme::BlackGlass => Color32::from_rgb(15, 23, 42),
-                    };
-                    let dot_ring = if p.is_white {
-                        Color32::from_rgba_unmultiplied(15, 23, 42, 80)
-                    } else {
-                        Color32::from_rgba_unmultiplied(255, 255, 255, 140)
-                    };
-                    painter.circle(dot_center, 4.0, dot_col, Stroke::new(1.0_f32, dot_ring));
-
-                    painter.text(
-                        Pos2::new(rect.center().x + 5.0, rect.center().y),
-                        Align2::CENTER_CENTER,
-                        title,
-                        font,
-                        text_col,
-                    );
-                }
-            });
-        });
     changed
 }
 

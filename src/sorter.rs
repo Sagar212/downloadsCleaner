@@ -20,14 +20,17 @@ pub struct PlannedMove {
     pub from: PathBuf,
     pub to: PathBuf,
     pub is_dir: bool,
+    pub size_bytes: u64,
 }
 
 #[derive(Debug, Clone, Default)]
 pub struct ScanReport {
     pub moves: Vec<PlannedMove>,
     pub category_counts: BTreeMap<String, usize>,
+    pub category_bytes: BTreeMap<String, u64>,
     pub file_count: usize,
     pub folder_count: usize,
+    pub total_file_bytes: u64,
 }
 
 #[derive(Debug, Clone)]
@@ -42,19 +45,63 @@ pub struct RunResult {
     pub errors: Vec<String>,
 }
 
+pub fn format_bytes(bytes: u64) -> String {
+    const KB: f64 = 1024.0;
+    const MB: f64 = KB * 1024.0;
+    const GB: f64 = MB * 1024.0;
+    const TB: f64 = GB * 1024.0;
+
+    let b = bytes as f64;
+    if b >= TB {
+        format!("{:.2} TB", b / TB)
+    } else if b >= GB {
+        format!("{:.2} GB", b / GB)
+    } else if b >= MB {
+        format!("{:.1} MB", b / MB)
+    } else if b >= KB {
+        format!("{:.1} KB", b / KB)
+    } else {
+        format!("{bytes} B")
+    }
+}
+
 pub fn is_parent_category(name: &str) -> bool {
     PARENT_CATEGORIES
         .iter()
         .any(|c| c.eq_ignore_ascii_case(name))
 }
 
+pub fn is_video_extension(ext: &str) -> bool {
+    matches!(
+        ext.trim_start_matches('.').to_ascii_lowercase().as_str(),
+        "mp4"
+            | "mkv"
+            | "avi"
+            | "mov"
+            | "wmv"
+            | "flv"
+            | "webm"
+            | "m4v"
+            | "3gp"
+            | "ts"
+            | "m2ts"
+            | "mts"
+            | "mpg"
+            | "mpeg"
+            | "vob"
+            | "ogv"
+    )
+}
+
 pub fn category_for_extension(ext: &str) -> Option<&'static str> {
     let e = ext.trim_start_matches('.').to_ascii_lowercase();
+    if is_video_extension(&e) {
+        return Some("Videos");
+    }
     match e.as_str() {
         "jpg" | "jpeg" | "png" | "gif" | "bmp" | "webp" | "svg" | "ico" | "heic" | "tif"
-        | "tiff" => Some("Images"),
-        "mp4" | "mkv" | "avi" | "mov" | "wmv" | "flv" | "webm" | "m4v" | "3gp" => Some("Videos"),
-        "mp3" | "wav" | "flac" | "aac" | "ogg" | "m4a" | "wma" | "opus" => Some("Audio"),
+        | "tiff" | "avif" | "raw" => Some("Images"),
+        "mp3" | "wav" | "flac" | "aac" | "ogg" | "m4a" | "wma" | "opus" | "aiff" => Some("Audio"),
         "pdf" | "doc" | "docx" | "xls" | "xlsx" | "ppt" | "pptx" | "txt" | "csv" | "rtf"
         | "md" | "odt" | "ods" | "odp" | "epub" => Some("Documents"),
         "zip" | "rar" | "7z" | "tar" | "gz" | "bz2" | "xz" | "iso" | "torrent" | "001" | "002"
@@ -62,8 +109,21 @@ pub fn category_for_extension(ext: &str) -> Option<&'static str> {
         "exe" | "msi" | "apk" | "dmg" | "deb" | "bat" | "cmd" | "ps1" | "sh" => Some("Programs"),
         "py" | "js" | "ts" | "jsx" | "tsx" | "html" | "htm" | "css" | "scss" | "json" | "xml"
         | "java" | "c" | "cpp" | "h" | "cs" | "go" | "rs" | "php" | "rb" | "sql" | "yaml"
-        | "yml" => Some("Code"),
+        | "yml" | "toml" => Some("Code"),
         _ => None,
+    }
+}
+
+#[inline]
+pub fn fast_entry_size(entry: &fs::DirEntry) -> u64 {
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        entry.metadata().map(|m| m.file_size()).unwrap_or(0)
+    }
+    #[cfg(not(windows))]
+    {
+        entry.metadata().map(|m| m.len()).unwrap_or(0)
     }
 }
 
@@ -83,7 +143,11 @@ pub fn scan_directory(
             continue;
         };
 
-        if path.is_dir() {
+        let Ok(ft) = entry.file_type() else {
+            continue;
+        };
+
+        if ft.is_dir() {
             if !organize_subfolders || is_parent_category(name) {
                 continue;
             }
@@ -105,12 +169,14 @@ pub fn scan_directory(
                 from: path,
                 to: dest,
                 is_dir: true,
+                size_bytes: 0,
             });
-        } else if path.is_file() {
+        } else if ft.is_file() {
             if AppConfig::is_protected_file(&path) {
                 continue;
             }
 
+            let size_bytes = fast_entry_size(&entry);
             let ext = path
                 .extension()
                 .and_then(|e| e.to_str())
@@ -134,11 +200,17 @@ pub fn scan_directory(
                 .category_counts
                 .entry(parent_cat.to_string())
                 .or_insert(0) += 1;
+            *report
+                .category_bytes
+                .entry(parent_cat.to_string())
+                .or_insert(0) += size_bytes;
             report.file_count += 1;
+            report.total_file_bytes += size_bytes;
             report.moves.push(PlannedMove {
                 from: path,
                 to: dest,
                 is_dir: false,
+                size_bytes,
             });
         }
     }
@@ -194,10 +266,9 @@ pub fn execute_plan(plan: &[PlannedMove]) -> RunResult {
                 });
             }
             Err(e) => {
-                result.errors.push(format!(
-                    "Failed to move {}: {e}",
-                    item.from.display()
-                ));
+                result
+                    .errors
+                    .push(format!("Failed to move {}: {e}", item.from.display()));
             }
         }
     }
@@ -236,7 +307,7 @@ mod tests {
             .duration_since(UNIX_EPOCH)
             .unwrap()
             .as_nanos();
-        let dir = std::env::temp_dir().join(format!("glass_clean_{name}_{nanos}"));
+        let dir = std::env::temp_dir().join(format!("bee_clean_{name}_{nanos}"));
         fs::create_dir_all(&dir).unwrap();
         dir
     }
@@ -244,7 +315,7 @@ mod tests {
     #[test]
     fn sorts_files_and_folders_and_undoes() {
         let dir = make_temp_dir("sort");
-        fs::write(dir.join("photo.jpg"), b"img").unwrap();
+        fs::write(dir.join("photo.jpg"), b"imgdata").unwrap();
         fs::write(dir.join("notes.pdf"), b"doc").unwrap();
         fs::write(dir.join("readme"), b"noext").unwrap();
         fs::create_dir_all(dir.join("png")).unwrap();
@@ -253,6 +324,7 @@ mod tests {
         let report = scan_directory(&dir, true, true).unwrap();
         assert_eq!(report.file_count, 3);
         assert_eq!(report.folder_count, 2);
+        assert_eq!(report.total_file_bytes, 15);
 
         let res = execute_plan(&report.moves);
         assert!(res.errors.is_empty());

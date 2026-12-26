@@ -24,8 +24,7 @@ pub fn apply_windows_glass(theme: GlassTheme) {
     use windows_sys::Win32::UI::WindowsAndMessaging::{FindWindowW, GetForegroundWindow};
 
     unsafe {
-        // Prefer exact window lookup by title, fall back to foreground window
-        let title: Vec<u16> = "GlassClean\0".encode_utf16().collect();
+        let title: Vec<u16> = "BeeCleaner\0".encode_utf16().collect();
         let mut hwnd = FindWindowW(std::ptr::null(), title.as_ptr());
         if hwnd.is_null() {
             hwnd = GetForegroundWindow();
@@ -34,7 +33,6 @@ pub fn apply_windows_glass(theme: GlassTheme) {
             return;
         }
 
-        // Extend DWM glass sheet across entire client area
         let margins = Margins {
             cx_left_width: -1,
             cx_right_width: -1,
@@ -43,7 +41,6 @@ pub fn apply_windows_glass(theme: GlassTheme) {
         };
         let _ = DwmExtendFrameIntoClientArea(hwnd, &margins);
 
-        // Sync Windows titlebar & Acrylic tint with White Glass (0) vs Black Glass (1)
         let dark: i32 = match theme {
             GlassTheme::BlackGlass => 1,
             GlassTheme::WhiteGlass => 0,
@@ -55,7 +52,6 @@ pub fn apply_windows_glass(theme: GlassTheme) {
             std::mem::size_of::<i32>() as u32,
         );
 
-        // Rounded Windows 11 corners (DWMWCP_ROUND = 2)
         let round_corners: i32 = 2;
         let _ = DwmSetWindowAttribute(
             hwnd,
@@ -64,8 +60,7 @@ pub fn apply_windows_glass(theme: GlassTheme) {
             std::mem::size_of::<i32>() as u32,
         );
 
-        // Windows 11 Acrylic backdrop (DWMSBT_TRANSIENTWINDOW = 3)
-        let backdrop: i32 = 3;
+        let backdrop: i32 = 3; // DWMSBT_TRANSIENTWINDOW (Acrylic)
         let _ = DwmSetWindowAttribute(
             hwnd,
             DWMWA_SYSTEMBACKDROP_TYPE as u32,
