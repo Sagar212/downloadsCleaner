@@ -992,75 +992,77 @@ impl BeeCleanerApp {
 
                             ui.add_space(6.0);
 
-                            // Main Capacity Row: Giant "5.00 TB" on left + Structured Used / Free blocks on right
-                            ui.horizontal(|ui| {
-                                ui.allocate_ui_with_layout(
-                                    Vec2::new(inner_w * 0.40, 56.0),
-                                    egui::Layout::top_down(egui::Align::Min),
-                                    |ui| {
-                                    ui.spacing_mut().item_spacing.y = 1.0;
-                                    ui.label(
-                                        RichText::new(format_bytes(total_storage))
-                                            .font(bold_font(28.0))
-                                            .color(p.text_primary),
-                                    );
-                                    ui.label(
-                                        RichText::new("Combined volume capacity")
-                                            .font(regular_font(11.5))
-                                            .color(p.text_muted),
-                                    );
-                                });
-
-                                ui.allocate_ui_with_layout(
-                                    Vec2::new(inner_w * 0.56, 56.0),
-                                    egui::Layout::right_to_left(egui::Align::Center),
-                                    |ui| {
-                                        // Free block
-                                        Frame::new()
-                                            .fill(p.table_bg)
-                                            .stroke(Stroke::new(1.0_f32, p.table_border))
-                                            .corner_radius(CornerRadius::same(8))
-                                            .inner_margin(Margin::symmetric(10, 6))
-                                            .show(ui, |ui| {
-                                                ui.vertical(|ui| {
-                                                    ui.spacing_mut().item_spacing.y = 1.0;
-                                                    ui.label(
-                                                        RichText::new("AVAILABLE")
-                                                            .font(semibold_font(9.5))
-                                                            .color(p.success),
-                                                    );
-                                                    ui.label(
-                                                        RichText::new(format_bytes(total_free))
-                                                            .font(semibold_font(13.5))
-                                                            .color(p.text_primary),
-                                                    );
-                                                });
-                                            });
-
-                                        // Used block
-                                        Frame::new()
-                                            .fill(p.table_bg)
-                                            .stroke(Stroke::new(1.0_f32, p.table_border))
-                                            .corner_radius(CornerRadius::same(8))
-                                            .inner_margin(Margin::symmetric(10, 6))
-                                            .show(ui, |ui| {
-                                                ui.vertical(|ui| {
-                                                    ui.spacing_mut().item_spacing.y = 1.0;
-                                                    ui.label(
-                                                        RichText::new("USED SPACE")
-                                                            .font(semibold_font(9.5))
-                                                            .color(p.accent_text),
-                                                    );
-                                                    ui.label(
-                                                        RichText::new(format_bytes(total_used))
-                                                            .font(semibold_font(13.5))
-                                                            .color(p.text_primary),
-                                                    );
-                                                });
-                                            });
-                                    },
+                            // Main Capacity Row (painter-positioned: immune to layout collapse)
+                            {
+                                let worst = self.drives.iter().min_by_key(|d| d.health_percent());
+                                let pool_hp = if self.drives.is_empty() {
+                                    100
+                                } else {
+                                    self.drives.iter().map(|d| d.health_percent()).sum::<u32>()
+                                        / self.drives.len() as u32
+                                };
+                                let pool_hl = worst.map(|d| d.health_label()).unwrap_or("Healthy");
+                                let (row_rect, _) =
+                                    ui.allocate_exact_size(Vec2::new(inner_w, 56.0), Sense::hover());
+                                let painter = ui.painter();
+                                painter.text(
+                                    row_rect.left_top(),
+                                    egui::Align2::LEFT_TOP,
+                                    format_bytes(total_storage),
+                                    bold_font(28.0),
+                                    p.text_primary,
                                 );
-                            });
+                                painter.text(
+                                    row_rect.left_top() + Vec2::new(0.0, 37.0),
+                                    egui::Align2::LEFT_TOP,
+                                    "Combined volume capacity",
+                                    regular_font(11.5),
+                                    p.text_muted,
+                                );
+                                let used_s = format_bytes(total_used);
+                                let free_s = format_bytes(total_free);
+                                let health_s = format!("{pool_hp}%  {pool_hl}");
+                                let health_col = health_color(p, pool_hl);
+                                let blocks: [(&str, &str, Color32); 3] = [
+                                    ("USED SPACE", used_s.as_str(), p.accent_text),
+                                    ("AVAILABLE", free_s.as_str(), p.success),
+                                    ("DRIVE HEALTH", health_s.as_str(), health_col),
+                                ];
+                                let block_w = 122.0_f32;
+                                let mut x = row_rect.right();
+                                for (title, value, col) in blocks.iter().rev() {
+                                    let left = x - block_w;
+                                    if left < row_rect.left() + 190.0 {
+                                        break;
+                                    }
+                                    let r = egui::Rect::from_min_size(
+                                        egui::Pos2::new(left, row_rect.top() + 3.0),
+                                        Vec2::new(block_w, 48.0),
+                                    );
+                                    painter.rect(
+                                        r,
+                                        CornerRadius::same(8),
+                                        p.table_bg,
+                                        Stroke::new(1.0_f32, p.table_border),
+                                        egui::StrokeKind::Inside,
+                                    );
+                                    painter.text(
+                                        r.left_top() + Vec2::new(10.0, 8.0),
+                                        egui::Align2::LEFT_TOP,
+                                        *title,
+                                        semibold_font(9.5),
+                                        *col,
+                                    );
+                                    painter.text(
+                                        r.left_top() + Vec2::new(10.0, 24.0),
+                                        egui::Align2::LEFT_TOP,
+                                        *value,
+                                        semibold_font(13.5),
+                                        p.text_primary,
+                                    );
+                                    x = left - 8.0;
+                                }
+                            }
 
                             ui.add_space(10.0);
 
@@ -1317,6 +1319,23 @@ impl BeeCleanerApp {
                                                 });
                                         }
 
+                                        {
+                                            let hp = d.health_percent();
+                                            let hl = d.health_label();
+                                            let hc = health_color(p, hl);
+                                            Frame::new()
+                                                .fill(p.solid_fill)
+                                                .stroke(Stroke::new(1.0_f32, hc))
+                                                .corner_radius(CornerRadius::same(5))
+                                                .inner_margin(Margin::symmetric(6, 1))
+                                                .show(ui, |ui| {
+                                                    ui.label(
+                                                        RichText::new(format!("{hl} {hp}%"))
+                                                            .font(semibold_font(10.5))
+                                                            .color(hc),
+                                                    );
+                                                });
+                                        }
                                         if snap.is_scanning {
                                             ui.label(
                                                 RichText::new("Scanning...")
@@ -3264,4 +3283,12 @@ fn render_virtual_aligned_row(
             }
         }
     });
+}
+
+fn health_color(p: &FluentPalette, label: &str) -> Color32 {
+    match label {
+        "Healthy" => p.success,
+        "Unhealthy" | "Low space" => p.danger,
+        _ => p.accent_text,
+    }
 }

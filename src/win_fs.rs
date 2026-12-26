@@ -31,9 +31,40 @@ pub struct DriveInfo {
     pub file_system: String,
     pub total_bytes: u64,
     pub free_bytes: u64,
+    /// Windows volume HealthStatus (`Healthy` / `Warning` / `Unhealthy` / `Unknown`).
+    pub health_status: String,
 }
 
 impl DriveInfo {
+    /// Health score 0-100: volume status from Windows, penalised when the drive is nearly full.
+    pub fn health_percent(&self) -> u32 {
+        let used = self.used_percent() as f32;
+        let penalty = (used - 80.0).max(0.0) * 1.5;
+        let (base, cap) = match self.health_status.as_str() {
+            "Healthy" => (100.0_f32, 100.0_f32),
+            "Warning" => (70.0, 70.0),
+            "Unhealthy" => (30.0, 30.0),
+            _ => (92.0, 100.0),
+        };
+        (base - penalty).clamp(0.0, cap).round() as u32
+    }
+
+    pub fn health_label(&self) -> &'static str {
+        match self.health_status.as_str() {
+            "Unhealthy" => "Unhealthy",
+            "Warning" => "Warning",
+            _ => {
+                let pct = self.health_percent();
+                if pct >= 85 {
+                    "Healthy"
+                } else if pct >= 60 {
+                    "Fair"
+                } else {
+                    "Low space"
+                }
+            }
+        }
+    }
     #[inline]
     pub fn used_bytes(&self) -> u64 {
         self.total_bytes.saturating_sub(self.free_bytes)
@@ -228,7 +259,36 @@ where
     })
 }
 
+/// Reads per-volume HealthStatus (no admin needed) via `Get-Volume`; runs on a worker thread.
+#[cfg(windows)]
+fn query_volume_health() -> std::collections::HashMap<char, String> {
+    use std::os::windows::process::CommandExt;
+    let mut map = std::collections::HashMap::new();
+    let out = std::process::Command::new("powershell.exe")
+        .args([
+            "-NoProfile",
+            "-NonInteractive",
+            "-Command",
+            "Get-Volume | Where-Object DriveLetter | ForEach-Object { \"$($_.DriveLetter)|$($_.HealthStatus)\" }",
+        ])
+        .creation_flags(0x0800_0000)
+        .output();
+    if let Ok(o) = out {
+        for line in String::from_utf8_lossy(&o.stdout).lines() {
+            let mut it = line.trim().splitn(2, '|');
+            if let (Some(l), Some(s)) = (it.next(), it.next()) {
+                if let Some(c) = l.chars().next() {
+                    map.insert(c.to_ascii_uppercase(), s.trim().to_string());
+                }
+            }
+        }
+    }
+    map
+}
+
 pub fn enumerate_system_drives() -> Vec<DriveInfo> {
+    #[cfg(windows)]
+    let health_map = query_volume_health();
     #[cfg(windows)]
     {
         use windows_sys::Win32::Storage::FileSystem::{
@@ -297,6 +357,10 @@ pub fn enumerate_system_drives() -> Vec<DriveInfo> {
                 file_system,
                 total_bytes: total,
                 free_bytes: free,
+                health_status: health_map
+                    .get(&letter_char)
+                    .cloned()
+                    .unwrap_or_else(|| "Unknown".to_string()),
             });
         }
         drives
@@ -310,6 +374,7 @@ pub fn enumerate_system_drives() -> Vec<DriveInfo> {
             file_system: "ext4".to_string(),
             total_bytes: 0,
             free_bytes: 0,
+            health_status: "Unknown".to_string(),
         }]
     }
 }
