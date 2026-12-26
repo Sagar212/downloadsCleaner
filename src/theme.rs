@@ -10,11 +10,7 @@ use std::sync::Arc;
 /// Fluent motion duration (170 ms — right inside the 150–200 ms Windows 11 Fluent motion spec).
 pub const FLUENT_ANIM_SECS: f32 = 0.17;
 
-/// Four-layer Windows 11 Fluent Material Design palette:
-/// 1. Mica         — Main window canvas background
-/// 2. Acrylic      — Navigation rail, floating command bars & live scan banners
-/// 3. Frosted      — Dashboard cards, drive cards, quick action tiles & content panels
-/// 4. Solid        — Buttons, inputs, segmented controls & compact file tables
+/// Four-layer Windows 11 Fluent Material Design palette + iOS Storage Segment colors.
 #[derive(Clone, Copy)]
 pub struct FluentPalette {
     pub is_light: bool,
@@ -73,8 +69,16 @@ pub struct FluentPalette {
     pub track_border: Color32,
     pub knob_col: Color32,
     pub success: Color32,
-    pub warning: Color32,
     pub danger: Color32,
+
+    // iOS-style Segmented Drive Storage Bar Palette
+    pub seg_apps: Color32,
+    pub seg_videos: Color32,
+    pub seg_audio: Color32,
+    pub seg_photos: Color32,
+    pub seg_docs: Color32,
+    pub seg_system: Color32,
+    pub seg_track: Color32,
 }
 
 impl FluentPalette {
@@ -89,11 +93,9 @@ impl FluentPalette {
         Self {
             is_light: false,
 
-            // Layer 1: Mica Dark — translucent neutral charcoal letting Win11 DWM Mica bleed softly
             mica_bg: Color32::from_rgba_unmultiplied(22, 22, 25, 156),
             divider: Color32::from_rgba_unmultiplied(255, 255, 255, 16),
 
-            // Layer 2: Acrylic Dark
             acrylic_fill: Color32::from_rgba_unmultiplied(30, 30, 34, 206),
             acrylic_border: Color32::from_rgba_unmultiplied(255, 255, 255, 20),
             acrylic_highlight: Color32::from_rgba_unmultiplied(255, 255, 255, 28),
@@ -104,7 +106,6 @@ impl FluentPalette {
                 color: Color32::from_rgba_unmultiplied(0, 0, 0, 95),
             },
 
-            // Layer 3: Frosted Glass Dark (12px cards, subtle contextual hover, zero neon border glow)
             frosted_fill: Color32::from_rgba_unmultiplied(38, 38, 43, 178),
             frosted_hover_fill: Color32::from_rgba_unmultiplied(48, 48, 55, 204),
             frosted_border: Color32::from_rgba_unmultiplied(255, 255, 255, 17),
@@ -116,18 +117,17 @@ impl FluentPalette {
                 color: Color32::from_rgba_unmultiplied(0, 0, 0, 65),
             },
 
-            // Layer 4: Solid Surface Dark
             solid_fill: Color32::from_rgb(45, 45, 50),
-            solid_hover_fill: Color32::from_rgb(56, 56, 62),
+            solid_hover_fill: Color32::from_rgb(58, 58, 65),
             solid_active_fill: Color32::from_rgb(36, 36, 40),
-            solid_border: Color32::from_rgba_unmultiplied(255, 255, 255, 22),
-            solid_hover_border: Color32::from_rgba_unmultiplied(255, 255, 255, 42),
+            solid_border: Color32::from_rgba_unmultiplied(255, 255, 255, 24),
+            solid_hover_border: Color32::from_rgba_unmultiplied(255, 255, 255, 48),
             solid_disabled_fill: Color32::from_rgba_unmultiplied(45, 45, 50, 110),
             solid_disabled_text: Color32::from_rgb(108, 108, 118),
 
             table_bg: Color32::from_rgb(26, 26, 30),
             table_header_bg: Color32::from_rgb(33, 33, 38),
-            table_row_alt: Color32::from_rgba_unmultiplied(255, 255, 255, 6),
+            table_row_alt: Color32::from_rgba_unmultiplied(255, 255, 255, 7),
             table_row_hover: Color32::from_rgba_unmultiplied(255, 255, 255, 16),
             table_border: Color32::from_rgba_unmultiplied(255, 255, 255, 18),
 
@@ -135,9 +135,8 @@ impl FluentPalette {
             text_secondary: Color32::from_rgb(200, 200, 208),
             text_muted: Color32::from_rgb(142, 142, 152),
 
-            // Honey Gold Accent (sparingly applied)
-            accent: Color32::from_rgb(245, 158, 11),      // #F59E0B Honey Gold
-            accent_text: Color32::from_rgb(251, 191, 36), // #FBBF24 Warm Honey Text
+            accent: Color32::from_rgb(245, 158, 11),
+            accent_text: Color32::from_rgb(251, 191, 36),
             accent_subtle_fill: Color32::from_rgba_unmultiplied(245, 158, 11, 26),
             accent_subtle_border: Color32::from_rgba_unmultiplied(251, 191, 36, 72),
 
@@ -150,8 +149,16 @@ impl FluentPalette {
             track_border: Color32::from_rgba_unmultiplied(255, 255, 255, 42),
             knob_col: Color32::from_rgb(250, 250, 252),
             success: Color32::from_rgb(52, 211, 153),
-            warning: Color32::from_rgb(251, 191, 36),
             danger: Color32::from_rgb(248, 113, 113),
+
+            // iOS Storage Category Palette (Dark Mica)
+            seg_apps: Color32::from_rgb(59, 130, 246),   // #3B82F6 Electric Blue (Apps)
+            seg_videos: Color32::from_rgb(168, 85, 247), // #A855F7 Vivid Purple (Videos)
+            seg_audio: Color32::from_rgb(244, 63, 94),   // #F43F5E Rose Pink (Music)
+            seg_photos: Color32::from_rgb(16, 185, 129), // #10B981 Emerald (Photos)
+            seg_docs: Color32::from_rgb(245, 158, 11),   // #F59E0B Honey Amber (Docs & Archives)
+            seg_system: Color32::from_rgb(100, 116, 139),// #64748B Cool Slate (System & Other)
+            seg_track: Color32::from_rgb(24, 24, 28),
         }
     }
 
@@ -159,11 +166,9 @@ impl FluentPalette {
         Self {
             is_light: true,
 
-            // Layer 1: Mica Light — crisp Win11 daylight Mica tint
             mica_bg: Color32::from_rgba_unmultiplied(243, 243, 246, 174),
             divider: Color32::from_rgba_unmultiplied(0, 0, 0, 16),
 
-            // Layer 2: Acrylic Light
             acrylic_fill: Color32::from_rgba_unmultiplied(250, 250, 252, 216),
             acrylic_border: Color32::from_rgba_unmultiplied(0, 0, 0, 16),
             acrylic_highlight: Color32::from_rgba_unmultiplied(255, 255, 255, 245),
@@ -174,7 +179,6 @@ impl FluentPalette {
                 color: Color32::from_rgba_unmultiplied(15, 23, 42, 12),
             },
 
-            // Layer 3: Frosted Glass Light
             frosted_fill: Color32::from_rgba_unmultiplied(255, 255, 255, 212),
             frosted_hover_fill: Color32::from_rgba_unmultiplied(255, 255, 255, 248),
             frosted_border: Color32::from_rgba_unmultiplied(0, 0, 0, 15),
@@ -186,12 +190,11 @@ impl FluentPalette {
                 color: Color32::from_rgba_unmultiplied(15, 23, 42, 10),
             },
 
-            // Layer 4: Solid Surface Light
             solid_fill: Color32::from_rgb(255, 255, 255),
-            solid_hover_fill: Color32::from_rgb(246, 246, 249),
-            solid_active_fill: Color32::from_rgb(236, 236, 240),
+            solid_hover_fill: Color32::from_rgb(244, 244, 248),
+            solid_active_fill: Color32::from_rgb(235, 235, 240),
             solid_border: Color32::from_rgba_unmultiplied(0, 0, 0, 22),
-            solid_hover_border: Color32::from_rgba_unmultiplied(0, 0, 0, 40),
+            solid_hover_border: Color32::from_rgba_unmultiplied(0, 0, 0, 44),
             solid_disabled_fill: Color32::from_rgba_unmultiplied(235, 235, 240, 150),
             solid_disabled_text: Color32::from_rgb(156, 156, 166),
 
@@ -205,9 +208,8 @@ impl FluentPalette {
             text_secondary: Color32::from_rgb(72, 72, 82),
             text_muted: Color32::from_rgb(116, 116, 128),
 
-            // Honey Gold Accent (calibrated for light daylight legibility)
-            accent: Color32::from_rgb(217, 119, 6),      // #D97706 Rich Honey Gold
-            accent_text: Color32::from_rgb(180, 83, 9),  // #B45309 Deep Honey Ink
+            accent: Color32::from_rgb(217, 119, 6),
+            accent_text: Color32::from_rgb(180, 83, 9),
             accent_subtle_fill: Color32::from_rgba_unmultiplied(245, 158, 11, 24),
             accent_subtle_border: Color32::from_rgba_unmultiplied(217, 119, 6, 75),
 
@@ -220,8 +222,16 @@ impl FluentPalette {
             track_border: Color32::from_rgba_unmultiplied(0, 0, 0, 34),
             knob_col: Color32::from_rgb(255, 255, 255),
             success: Color32::from_rgb(5, 150, 105),
-            warning: Color32::from_rgb(217, 119, 6),
             danger: Color32::from_rgb(220, 38, 38),
+
+            // iOS Storage Category Palette (Light Mica)
+            seg_apps: Color32::from_rgb(37, 99, 235),    // #2563EB Crisp Royal Blue
+            seg_videos: Color32::from_rgb(147, 51, 234), // #9333EA Vivid Violet
+            seg_audio: Color32::from_rgb(225, 29, 72),   // #E11D48 Crimson Rose
+            seg_photos: Color32::from_rgb(5, 150, 105),  // #059669 Deep Emerald
+            seg_docs: Color32::from_rgb(217, 119, 6),    // #D97706 Honey Amber
+            seg_system: Color32::from_rgb(148, 163, 184),// #94A3B8 Soft Slate
+            seg_track: Color32::from_rgb(229, 231, 235),
         }
     }
 }
@@ -249,7 +259,6 @@ pub fn mono_font(size: f32) -> FontId {
 pub fn install_windows_fonts(ctx: &egui::Context) {
     let mut fonts = FontDefinitions::default();
 
-    // Primary Proportional: Windows 11 Segoe UI Variable (SegUIVar.ttf), fallback to Segoe UI (segoeui.ttf)
     if let Ok(bytes) = fs::read(r"C:\Windows\Fonts\segoeui.ttf") {
         fonts.font_data.insert(
             "segoeui".to_owned(),
@@ -366,12 +375,10 @@ pub fn apply_egui_visuals(ctx: &egui::Context, theme: GlassTheme) {
 // MATERIAL LAYER SURFACES (Mica • Acrylic • Frosted Glass • Solid Surface)
 // ─────────────────────────────────────────────────────────────────────────────
 
-/// Layer 1: Mica base window tint over native DWM Mica backdrop
 pub fn paint_mica_canvas(ui: &Ui, rect: Rect, p: &FluentPalette) {
     ui.painter().rect_filled(rect, CornerRadius::ZERO, p.mica_bg);
 }
 
-/// Layer 2: Acrylic floating panel / command surface (12px radius, subtle top highlight)
 pub fn acrylic_panel<R>(
     ui: &mut Ui,
     p: &FluentPalette,
@@ -399,7 +406,6 @@ pub fn acrylic_panel<R>(
     resp
 }
 
-/// Layer 3: Frosted Glass container card (12px radius, clean Fluent elevation)
 pub fn frosted_card<R>(
     ui: &mut Ui,
     p: &FluentPalette,
@@ -414,7 +420,6 @@ pub fn frosted_card<R>(
         .show(ui, inner_fn)
 }
 
-/// Layer 4: Solid Surface container for compact data tables & structured lists
 pub fn solid_table_frame<R>(
     ui: &mut Ui,
     p: &FluentPalette,
@@ -429,7 +434,7 @@ pub fn solid_table_frame<R>(
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
-// VECTOR FLUENT ICONS & BRAND EMBLEM
+// VECTOR FLUENT ICONS (Including Settings Gear) & BRAND EMBLEM
 // ─────────────────────────────────────────────────────────────────────────────
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -441,9 +446,16 @@ pub enum FluentIcon {
     Clean,
     Videos,
     Drive,
+    Settings,
 }
 
-pub fn paint_fluent_icon(painter: &egui::Painter, center: Pos2, size: f32, icon: FluentIcon, col: Color32) {
+pub fn paint_fluent_icon(
+    painter: &egui::Painter,
+    center: Pos2,
+    size: f32,
+    icon: FluentIcon,
+    col: Color32,
+) {
     let half = size * 0.5;
     let stroke = Stroke::new(1.45_f32, col);
 
@@ -451,37 +463,62 @@ pub fn paint_fluent_icon(painter: &egui::Painter, center: Pos2, size: f32, icon:
         FluentIcon::Dashboard => {
             let gap = 1.3;
             let cell = half - gap * 0.5 - 0.6;
-            let tl = Rect::from_min_size(Pos2::new(center.x - gap * 0.5 - cell, center.y - gap * 0.5 - cell), Vec2::splat(cell));
-            let tr = Rect::from_min_size(Pos2::new(center.x + gap * 0.5, center.y - gap * 0.5 - cell), Vec2::splat(cell));
-            let bl = Rect::from_min_size(Pos2::new(center.x - gap * 0.5 - cell, center.y + gap * 0.5), Vec2::splat(cell));
-            let br = Rect::from_min_size(Pos2::new(center.x + gap * 0.5, center.y + gap * 0.5), Vec2::splat(cell));
+            let tl = Rect::from_min_size(
+                Pos2::new(center.x - gap * 0.5 - cell, center.y - gap * 0.5 - cell),
+                Vec2::splat(cell),
+            );
+            let tr = Rect::from_min_size(
+                Pos2::new(center.x + gap * 0.5, center.y - gap * 0.5 - cell),
+                Vec2::splat(cell),
+            );
+            let bl = Rect::from_min_size(
+                Pos2::new(center.x - gap * 0.5 - cell, center.y + gap * 0.5),
+                Vec2::splat(cell),
+            );
+            let br = Rect::from_min_size(
+                Pos2::new(center.x + gap * 0.5, center.y + gap * 0.5),
+                Vec2::splat(cell),
+            );
             for r in [tl, tr, bl, br] {
                 painter.rect_stroke(r, CornerRadius::same(2), stroke, StrokeKind::Inside);
             }
         }
         FluentIcon::Sort => {
-            // Folder outline + right sort arrow
-            let r = Rect::from_center_size(Pos2::new(center.x, center.y + 0.8), Vec2::new(size - 2.0, size - 4.5));
+            let r = Rect::from_center_size(
+                Pos2::new(center.x, center.y + 0.8),
+                Vec2::new(size - 2.0, size - 4.5),
+            );
             painter.rect_stroke(r, CornerRadius::same(2), stroke, StrokeKind::Inside);
             painter.line_segment(
-                [Pos2::new(r.left() + 1.0, r.top() - 1.8), Pos2::new(r.left() + 6.0, r.top() - 1.8)],
+                [
+                    Pos2::new(r.left() + 1.0, r.top() - 1.8),
+                    Pos2::new(r.left() + 6.0, r.top() - 1.8),
+                ],
                 stroke,
             );
             painter.line_segment(
-                [Pos2::new(center.x - 2.8, center.y + 1.0), Pos2::new(center.x + 2.8, center.y + 1.0)],
+                [
+                    Pos2::new(center.x - 2.8, center.y + 1.0),
+                    Pos2::new(center.x + 2.8, center.y + 1.0),
+                ],
                 stroke,
             );
             painter.line_segment(
-                [Pos2::new(center.x + 0.8, center.y - 1.0), Pos2::new(center.x + 2.8, center.y + 1.0)],
+                [
+                    Pos2::new(center.x + 0.8, center.y - 1.0),
+                    Pos2::new(center.x + 2.8, center.y + 1.0),
+                ],
                 stroke,
             );
             painter.line_segment(
-                [Pos2::new(center.x + 0.8, center.y + 3.0), Pos2::new(center.x + 2.8, center.y + 1.0)],
+                [
+                    Pos2::new(center.x + 0.8, center.y + 3.0),
+                    Pos2::new(center.x + 2.8, center.y + 1.0),
+                ],
                 stroke,
             );
         }
         FluentIcon::FolderSizes => {
-            // 3 proportional horizontal storage bars
             let left = center.x - half + 1.2;
             let widths = [size - 2.4, (size - 2.4) * 0.68, (size - 2.4) * 0.42];
             let ys = [center.y - 4.4, center.y, center.y + 4.4];
@@ -491,21 +528,28 @@ pub fn paint_fluent_icon(painter: &egui::Painter, center: Pos2, size: f32, icon:
             }
         }
         FluentIcon::Duplicates => {
-            // Overlapping twin sheets
-            let back = Rect::from_center_size(Pos2::new(center.x - 1.8, center.y - 1.6), Vec2::new(size - 5.5, size - 4.5));
-            let front = Rect::from_center_size(Pos2::new(center.x + 1.8, center.y + 1.6), Vec2::new(size - 5.5, size - 4.5));
+            let back = Rect::from_center_size(
+                Pos2::new(center.x - 1.8, center.y - 1.6),
+                Vec2::new(size - 5.5, size - 4.5),
+            );
+            let front = Rect::from_center_size(
+                Pos2::new(center.x + 1.8, center.y + 1.6),
+                Vec2::new(size - 5.5, size - 4.5),
+            );
             painter.rect_stroke(back, CornerRadius::same(2), stroke, StrokeKind::Inside);
             painter.rect_stroke(front, CornerRadius::same(2), stroke, StrokeKind::Inside);
         }
         FluentIcon::Clean => {
-            // Fluent 4-point sparkle star + accent dot
             let r_outer = half - 1.0;
             let r_inner = r_outer * 0.34;
             let mut pts = Vec::with_capacity(8);
             for i in 0..8 {
                 let angle = (i as f32) * (TAU / 8.0) - (TAU / 4.0);
                 let rad = if i % 2 == 0 { r_outer } else { r_inner };
-                pts.push(Pos2::new(center.x + rad * angle.cos(), center.y + rad * angle.sin()));
+                pts.push(Pos2::new(
+                    center.x + rad * angle.cos(),
+                    center.y + rad * angle.sin(),
+                ));
             }
             painter.add(egui::Shape::closed_line(pts, stroke));
         }
@@ -524,14 +568,36 @@ pub fn paint_fluent_icon(painter: &egui::Painter, center: Pos2, size: f32, icon:
             painter.rect_stroke(r, CornerRadius::same(3), stroke, StrokeKind::Inside);
             painter.circle_filled(Pos2::new(r.right() - 3.6, center.y), 1.3, col);
             painter.line_segment(
-                [Pos2::new(r.left() + 3.0, center.y), Pos2::new(r.left() + 7.5, center.y)],
+                [
+                    Pos2::new(r.left() + 3.0, center.y),
+                    Pos2::new(r.left() + 7.5, center.y),
+                ],
                 stroke,
             );
+        }
+        FluentIcon::Settings => {
+            // Precision 8-tooth Fluent gear wheel
+            let body_r = half * 0.62;
+            let tooth_inner = body_r + 0.1;
+            let tooth_outer = half - 0.6;
+            painter.circle_stroke(center, body_r, Stroke::new(1.45_f32, col));
+            painter.circle_stroke(center, half * 0.25, Stroke::new(1.25_f32, col));
+            for i in 0..8 {
+                let a = (i as f32) * (TAU / 8.0);
+                let p1 = Pos2::new(
+                    center.x + tooth_inner * a.cos(),
+                    center.y + tooth_inner * a.sin(),
+                );
+                let p2 = Pos2::new(
+                    center.x + tooth_outer * a.cos(),
+                    center.y + tooth_outer * a.sin(),
+                );
+                painter.line_segment([p1, p2], Stroke::new(1.8_f32, col));
+            }
         }
     }
 }
 
-/// Paints the custom BeeCleaner hexagon-bee emblem
 pub fn paint_bee_logo(ui: &mut Ui, size: f32, p: &FluentPalette) {
     let (rect, _) = ui.allocate_exact_size(Vec2::splat(size), Sense::hover());
     let painter = ui.painter();
@@ -571,6 +637,153 @@ pub fn paint_bee_logo(ui: &mut Ui, size: f32, p: &FluentPalette) {
         ],
         Stroke::new(1.5_f32, Color32::from_rgb(18, 18, 22)),
     );
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// iOS / macOS MULTI-SEGMENT STORAGE BAR & LEGEND PRIMITIVES
+// ─────────────────────────────────────────────────────────────────────────────
+
+#[derive(Clone, Copy)]
+pub struct StorageSegment {
+    pub color: Color32,
+    pub bytes: u64,
+}
+
+/// Renders an Apple iOS / macOS Settings -> Storage style multi-segment horizontal pill bar
+/// with 170ms animated segment widths, crisp 1.5px separators, and rounded outer capsule caps.
+pub fn paint_ios_segmented_bar(
+    ui: &mut Ui,
+    p: &FluentPalette,
+    id_salt: impl std::hash::Hash,
+    total_capacity_bytes: u64,
+    segments: &[StorageSegment],
+    height: f32,
+) {
+    let width = ui.available_width().max(40.0);
+    let (track_rect, _) = ui.allocate_exact_size(Vec2::new(width, height), Sense::hover());
+
+    if !ui.is_rect_visible(track_rect) {
+        return;
+    }
+
+    let painter = ui.painter();
+    let r = (height * 0.5).round() as u8;
+
+    // Track capsule (represents Free / Available capacity)
+    painter.rect(
+        track_rect,
+        CornerRadius::same(r),
+        p.seg_track,
+        Stroke::new(1.0_f32, p.divider),
+        StrokeKind::Inside,
+    );
+
+    if total_capacity_bytes == 0 {
+        return;
+    }
+
+    let sum_seg: u64 = segments.iter().map(|s| s.bytes).sum();
+    let denom = total_capacity_bytes.max(sum_seg).max(1) as f64;
+
+    // Animate each segment smoothly over 170ms
+    let base_id = Id::new(id_salt);
+    let mut active_widths: Vec<(Color32, f32)> = Vec::with_capacity(segments.len());
+
+    for (idx, seg) in segments.iter().enumerate() {
+        let target_frac = if seg.bytes > 0 {
+            (seg.bytes as f64 / denom).clamp(0.0, 1.0) as f32
+        } else {
+            0.0
+        };
+        let anim_frac = ui.ctx().animate_value_with_time(
+            base_id.with(idx),
+            target_frac,
+            FLUENT_ANIM_SECS,
+        );
+        if anim_frac > 0.0015 {
+            // Ensure tiny non-zero categories remain at least 4.5px wide so they stay legible
+            let px = (width * anim_frac).max(4.5);
+            active_widths.push((seg.color, px));
+        }
+    }
+
+    if active_widths.is_empty() {
+        return;
+    }
+
+    let gap = 1.5_f32;
+    let total_gaps = gap * (active_widths.len().saturating_sub(1) as f32);
+    let raw_px_sum: f32 = active_widths.iter().map(|(_, w)| *w).sum();
+    let max_usable = (width - total_gaps).max(4.0);
+
+    // If minimum-width boosts or 100% usage pushed sum > max_usable, scale proportionally
+    let scale = if raw_px_sum > max_usable {
+        max_usable / raw_px_sum
+    } else {
+        1.0
+    };
+
+    let count = active_widths.len();
+    let fills_to_right_edge = (raw_px_sum * scale + total_gaps) >= (width - 3.0);
+    let mut cursor_x = track_rect.left();
+
+    for (i, (col, raw_w)) in active_widths.into_iter().enumerate() {
+        let seg_w = (raw_w * scale).max(2.0);
+        let right_x = (cursor_x + seg_w).min(track_rect.right());
+        if right_x > cursor_x {
+            let seg_rect = Rect::from_min_max(
+                Pos2::new(cursor_x, track_rect.top()),
+                Pos2::new(right_x, track_rect.bottom()),
+            );
+
+            let left_r = if i == 0 { r } else { 2 };
+            let right_r = if i + 1 == count && fills_to_right_edge {
+                r
+            } else if i + 1 == count {
+                r.min(4)
+            } else {
+                2
+            };
+
+            painter.rect_filled(
+                seg_rect,
+                CornerRadius {
+                    nw: left_r,
+                    sw: left_r,
+                    ne: right_r,
+                    se: right_r,
+                },
+                col,
+            );
+        }
+        cursor_x = right_x + gap;
+    }
+}
+
+/// Renders a compact iOS-style category dot + label + byte size legend chip
+pub fn render_storage_legend_chip(
+    ui: &mut Ui,
+    p: &FluentPalette,
+    dot_color: Color32,
+    label: &str,
+    size_text: &str,
+) {
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = 5.0;
+        let (dot_rect, _) = ui.allocate_exact_size(Vec2::new(8.0, 14.0), Sense::hover());
+        ui.painter()
+            .circle_filled(dot_rect.center(), 3.6, dot_color);
+        ui.label(
+            egui::RichText::new(label)
+                .font(regular_font(11.5))
+                .color(p.text_secondary),
+        );
+        ui.label(
+            egui::RichText::new(size_text)
+                .font(mono_font(11.0))
+                .color(p.text_primary),
+        );
+    });
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -643,7 +856,57 @@ fn paint_crescent_moon(painter: &egui::Painter, c: Pos2, mask_bg: Color32, col: 
     painter.circle_filled(Pos2::new(c.x + 2.6, c.y - 2.0), 4.9, mask_bg);
 }
 
-/// Windows 11 Fluent Navigation Sidebar Item with animated 3x16 Honey Gold selection pill
+/// Compact Icon-Only Fluent Button (e.g. bottom-sidebar Settings gear button)
+pub fn fluent_icon_button(
+    ui: &mut Ui,
+    p: &FluentPalette,
+    id_salt: &str,
+    icon: FluentIcon,
+    selected: bool,
+) -> Response {
+    let (rect, resp) = ui.allocate_exact_size(Vec2::splat(32.0), Sense::click());
+    if resp.hovered() {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+    }
+
+    if ui.is_rect_visible(rect) {
+        let hov_t = ui.ctx().animate_bool_with_time(
+            Id::new(id_salt).with("ic_h"),
+            resp.hovered(),
+            FLUENT_ANIM_SECS,
+        );
+        let sel_t = ui.ctx().animate_bool_with_time(
+            Id::new(id_salt).with("ic_s"),
+            selected,
+            FLUENT_ANIM_SECS,
+        );
+
+        let fill = if selected {
+            p.accent_subtle_fill
+        } else if resp.is_pointer_button_down_on() {
+            p.solid_active_fill
+        } else {
+            lerp_color(p.solid_fill, p.solid_hover_fill, hov_t)
+        };
+        let border = if selected {
+            p.accent_subtle_border
+        } else {
+            lerp_color(p.solid_border, p.solid_hover_border, hov_t)
+        };
+        let icon_col = lerp_color(p.text_secondary, p.accent_text, sel_t.max(hov_t * 0.5));
+
+        ui.painter().rect(
+            rect,
+            CornerRadius::same(8),
+            fill,
+            Stroke::new(1.0_f32, border),
+            StrokeKind::Inside,
+        );
+        paint_fluent_icon(ui.painter(), rect.center(), 15.5, icon, icon_col);
+    }
+    resp
+}
+
 pub fn fluent_nav_item(
     ui: &mut Ui,
     p: &FluentPalette,
@@ -686,7 +949,6 @@ pub fn fluent_nav_item(
             );
         }
 
-        // Animated Honey Gold left indicator pill (PowerToys / WinUI 3 signature)
         if sel_t > 0.01 {
             let pill_h = 16.0 * sel_t;
             let pill_rect = Rect::from_center_size(
@@ -697,9 +959,7 @@ pub fn fluent_nav_item(
         }
 
         let icon_col = lerp_color(p.text_secondary, p.accent_text, sel_t);
-        let text_col = if selected {
-            p.text_primary
-        } else if resp.hovered() {
+        let text_col = if selected || resp.hovered() {
             p.text_primary
         } else {
             p.text_secondary
@@ -748,7 +1008,6 @@ pub fn fluent_nav_item(
     resp
 }
 
-/// Interactive Frosted Glass Quick Action Card with 170ms contextual hover transition
 pub fn fluent_quick_action_card(
     ui: &mut Ui,
     p: &FluentPalette,
@@ -758,7 +1017,7 @@ pub fn fluent_quick_action_card(
     subtitle: &str,
     width: f32,
 ) -> Response {
-    let desired = Vec2::new(width, 68.0);
+    let desired = Vec2::new(width, 66.0);
     let (rect, resp) = ui.allocate_exact_size(desired, Sense::click());
 
     if resp.hovered() {
@@ -788,7 +1047,6 @@ pub fn fluent_quick_action_card(
             StrokeKind::Inside,
         );
 
-        // Icon badge container
         let icon_box = Rect::from_center_size(
             Pos2::new(rect.left() + 28.0, rect.center().y),
             Vec2::splat(34.0),
@@ -804,7 +1062,6 @@ pub fn fluent_quick_action_card(
         );
         paint_fluent_icon(painter, icon_box.center(), 16.0, icon, p.accent);
 
-        // Title + Subtitle
         painter.text(
             Pos2::new(icon_box.right() + 12.0, rect.center().y - 8.5),
             Align2::LEFT_CENTER,
@@ -820,7 +1077,6 @@ pub fn fluent_quick_action_card(
             p.text_muted,
         );
 
-        // Subtle right chevron arrow on hover
         let chev_col = lerp_color(p.text_muted, p.text_primary, hover_t);
         let cx = rect.right() - 16.0 + hover_t * 2.0;
         let cy = rect.center().y;
@@ -837,7 +1093,6 @@ pub fn fluent_quick_action_card(
     resp
 }
 
-/// Layer 4: Solid Surface secondary button with 170ms hover transition
 pub fn fluent_button(
     ui: &mut Ui,
     p: &FluentPalette,
@@ -851,7 +1106,7 @@ pub fn fluent_button(
         .layout_no_wrap(label.to_owned(), font.clone(), p.text_primary);
     let desired = Vec2::new(
         (galley.size().x + 20.0).max(min_size.x),
-        min_size.y.max(30.0),
+        min_size.y.max(28.0),
     );
 
     let sense = if enabled {
@@ -898,7 +1153,54 @@ pub fn fluent_button(
     resp
 }
 
-/// Primary Honey Gold CTA button (sparingly used for primary page action)
+/// Dedicated compact 56×22 table-row action button (e.g. "Show" / "Open") that sits cleanly
+/// centered inside a 34px row with 6px vertical margin above and below (zero overlap).
+pub fn fluent_table_action_button(ui: &mut Ui, p: &FluentPalette, label: &str) -> Response {
+    let desired = Vec2::new(56.0, 22.0);
+    let (rect, resp) = ui.allocate_exact_size(desired, Sense::click());
+
+    if ui.is_rect_visible(rect) {
+        if resp.hovered() {
+            ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+        }
+
+        let hover_t = ui.ctx().animate_bool_with_time(
+            resp.id.with("tbl_act_h"),
+            resp.hovered(),
+            FLUENT_ANIM_SECS,
+        );
+
+        let (fill, border, text_col) = if resp.is_pointer_button_down_on() {
+            (p.solid_active_fill, p.accent, p.accent_text)
+        } else if resp.hovered() {
+            (p.solid_hover_fill, p.accent_subtle_border, p.text_primary)
+        } else {
+            (
+                lerp_color(p.solid_fill, p.solid_hover_fill, hover_t),
+                p.solid_border,
+                p.text_secondary,
+            )
+        };
+
+        ui.painter().rect(
+            rect,
+            CornerRadius::same(5),
+            fill,
+            Stroke::new(1.0_f32, border),
+            StrokeKind::Inside,
+        );
+        ui.painter().text(
+            rect.center(),
+            Align2::CENTER_CENTER,
+            label,
+            semibold_font(11.0),
+            text_col,
+        );
+    }
+
+    resp
+}
+
 pub fn primary_fluent_cta(
     ui: &mut Ui,
     p: &FluentPalette,
@@ -959,7 +1261,6 @@ pub fn primary_fluent_cta(
     resp
 }
 
-/// Fluent Segmented Pill Tab button
 pub fn fluent_pill_tab(
     ui: &mut Ui,
     p: &FluentPalette,
@@ -1016,7 +1317,6 @@ pub fn fluent_pill_tab(
     resp
 }
 
-/// WinUI 3 Toggle Switch with 170ms animated knob
 pub fn fluent_toggle_switch(ui: &mut Ui, p: &FluentPalette, on: &mut bool, label: &str) -> bool {
     let mut changed = false;
     ui.horizontal(|ui| {
@@ -1055,26 +1355,27 @@ pub fn fluent_toggle_switch(ui: &mut Ui, p: &FluentPalette, on: &mut bool, label
         };
         painter.circle_filled(Pos2::new(knob_x, rect.center().y), radius - 3.2, knob_col);
 
-        let lbl = ui.add(
-            egui::Label::new(
-                egui::RichText::new(label)
-                    .font(regular_font(12.5))
-                    .color(p.text_secondary),
-            )
-            .sense(Sense::click()),
-        );
-        if lbl.hovered() {
-            ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
-        }
-        if lbl.clicked() {
-            *on = !*on;
-            changed = true;
+        if !label.is_empty() {
+            let lbl = ui.add(
+                egui::Label::new(
+                    egui::RichText::new(label)
+                        .font(regular_font(12.5))
+                        .color(p.text_secondary),
+                )
+                .sense(Sense::click()),
+            );
+            if lbl.hovered() {
+                ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+            }
+            if lbl.clicked() {
+                *on = !*on;
+                changed = true;
+            }
         }
     });
     changed
 }
 
-/// Smooth animated Fluent horizontal meter bar (used for drive usage & folder size share)
 pub fn paint_fluent_meter(
     ui: &mut Ui,
     p: &FluentPalette,
@@ -1103,7 +1404,6 @@ pub fn paint_fluent_meter(
     }
 }
 
-/// Animated indeterminate shimmer + live telemetry banner on an Acrylic card
 pub fn render_live_scan_banner(
     ui: &mut Ui,
     p: &FluentPalette,
@@ -1113,7 +1413,6 @@ pub fn render_live_scan_banner(
 ) {
     acrylic_panel(ui, p, Margin::symmetric(14, 10), |ui| {
         ui.horizontal(|ui| {
-            // Pulsing Honey Gold dot
             let t = ui.input(|i| i.time) as f32;
             let pulse = ((t * 5.0).sin() * 0.5 + 0.5).clamp(0.25, 1.0);
             let (dot_rect, _) = ui.allocate_exact_size(Vec2::splat(10.0), Sense::hover());
@@ -1146,7 +1445,6 @@ pub fn render_live_scan_banner(
         });
 
         ui.add_space(6.0);
-        // Smooth travelling Honey Gold progress shimmer bar
         let (track, _) =
             ui.allocate_exact_size(Vec2::new(ui.available_width(), 4.0), Sense::hover());
         ui.painter()

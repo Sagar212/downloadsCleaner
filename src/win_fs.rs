@@ -72,14 +72,12 @@ fn build_win32_search_pattern(dir: &Path) -> Vec<u16> {
 
     let mut raw: Vec<u16> = dir.as_os_str().encode_wide().collect();
     while raw.last() == Some(&(b'\\' as u16)) || raw.last() == Some(&(b'/' as u16)) {
-        // Keep root slash for "C:\" -> len == 3 with ':' at index 1
         if raw.len() == 3 && raw[1] == b':' as u16 {
             break;
         }
         raw.pop();
     }
 
-    // Upgrade long paths (> 240 chars) to extended-length \\?\ prefix automatically
     let has_extended_prefix = raw.len() >= 4
         && raw[0] == b'\\' as u16
         && raw[1] == b'\\' as u16
@@ -89,7 +87,6 @@ fn build_win32_search_pattern(dir: &Path) -> Vec<u16> {
     let mut pattern = Vec::with_capacity(raw.len() + 12);
     if !has_extended_prefix && raw.len() >= 240 {
         if raw.len() >= 2 && raw[0] == b'\\' as u16 && raw[1] == b'\\' as u16 {
-            // UNC path \\server\share -> \\?\UNC\server\share
             pattern.extend_from_slice(&[
                 b'\\' as u16,
                 b'\\' as u16,
@@ -118,14 +115,14 @@ fn build_win32_search_pattern(dir: &Path) -> Vec<u16> {
     pattern
 }
 
-/// High-throughput zero-extra-syscall directory enumerator powered by Win32 `FindFirstFileExW`
+/// Zero-heap-allocation raw UTF-16 directory enumerator using Win32 `FindFirstFileExW`
 /// (`FindExInfoBasic` + `FIND_FIRST_EX_LARGE_FETCH`).
+/// Passes `(name_utf16_slice, size_bytes, is_dir, is_reparse_point)` directly from the stack buffer.
 #[cfg(windows)]
-pub fn for_each_dir_entry<F>(dir: &Path, mut on_entry: F) -> io::Result<()>
+pub fn for_each_dir_entry_raw<F>(dir: &Path, mut on_entry: F) -> io::Result<()>
 where
-    F: FnMut(FastDirEntry),
+    F: FnMut(&[u16], u64, bool, bool),
 {
-    use std::os::windows::ffi::OsStringExt;
     use windows_sys::Win32::Foundation::{ERROR_FILE_NOT_FOUND, INVALID_HANDLE_VALUE};
     use windows_sys::Win32::Storage::FileSystem::{
         FindExInfoBasic, FindExSearchNameMatch, FindFirstFileExW, FindNextFileW,
@@ -174,12 +171,7 @@ where
             let is_reparse_point = (attrs & FILE_ATTRIBUTE_REPARSE_POINT) != 0;
             let size_bytes = ((data.nFileSizeHigh as u64) << 32) | (data.nFileSizeLow as u64);
 
-            on_entry(FastDirEntry {
-                name: OsString::from_wide(name_slice),
-                size_bytes,
-                is_dir,
-                is_reparse_point,
-            });
+            on_entry(name_slice, size_bytes, is_dir, is_reparse_point);
         }
 
         let has_more = unsafe { FindNextFileW(handle, &mut data) };
@@ -192,9 +184,9 @@ where
 }
 
 #[cfg(not(windows))]
-pub fn for_each_dir_entry<F>(dir: &Path, mut on_entry: F) -> io::Result<()>
+pub fn for_each_dir_entry_raw<F>(dir: &Path, mut on_entry: F) -> io::Result<()>
 where
-    F: FnMut(FastDirEntry),
+    F: FnMut(&[u16], u64, bool, bool),
 {
     for entry in std::fs::read_dir(dir)?.flatten() {
         let Ok(ft) = entry.file_type() else {
@@ -207,14 +199,33 @@ where
         } else {
             0
         };
+        let utf16: Vec<u16> = entry.file_name().to_string_lossy().encode_utf16().collect();
+        on_entry(&utf16, size_bytes, is_dir, is_reparse_point);
+    }
+    Ok(())
+}
+
+/// High-throughput directory enumerator yielding `FastDirEntry`.
+pub fn for_each_dir_entry<F>(dir: &Path, mut on_entry: F) -> io::Result<()>
+where
+    F: FnMut(FastDirEntry),
+{
+    for_each_dir_entry_raw(dir, |name_u16, size_bytes, is_dir, is_reparse_point| {
+        #[cfg(windows)]
+        let name = {
+            use std::os::windows::ffi::OsStringExt;
+            OsString::from_wide(name_u16)
+        };
+        #[cfg(not(windows))]
+        let name = OsString::from(String::from_utf16_lossy(name_u16));
+
         on_entry(FastDirEntry {
-            name: entry.file_name(),
+            name,
             size_bytes,
             is_dir,
             is_reparse_point,
         });
-    }
-    Ok(())
+    })
 }
 
 pub fn enumerate_system_drives() -> Vec<DriveInfo> {
@@ -303,6 +314,132 @@ pub fn enumerate_system_drives() -> Vec<DriveInfo> {
     }
 }
 
+// ─────────────────────────────────────────────────────────────────────────────
+// NATIVE WIN32 SHELL EXPLORER REVEAL (Fixes paths with spaces, commas & parens)
+// ─────────────────────────────────────────────────────────────────────────────
+
+#[cfg(windows)]
+#[link(name = "shell32")]
+extern "system" {
+    fn ILCreateFromPathW(psz_path: *const u16) -> *mut core::ffi::c_void;
+    fn ILFree(pidl: *const core::ffi::c_void);
+    fn SHOpenFolderAndSelectItems(
+        pidl_folder: *const core::ffi::c_void,
+        cidl: u32,
+        apidl: *const *const core::ffi::c_void,
+        dw_flags: u32,
+    ) -> i32;
+    fn ShellExecuteW(
+        hwnd: *mut core::ffi::c_void,
+        lp_operation: *const u16,
+        lp_file: *const u16,
+        lp_parameters: *const u16,
+        lp_directory: *const u16,
+        n_show_cmd: i32,
+    ) -> isize;
+}
+
+#[cfg(windows)]
+#[link(name = "ole32")]
+extern "system" {
+    fn CoInitializeEx(pv_reserved: *const core::ffi::c_void, dw_co_init: u32) -> i32;
+    fn CoUninitialize();
+}
+
+/// Normalizes a path into standard Win32 backslash format (`C:\Users\name\file.bin`),
+/// stripping any `\\?\` extended prefix so Windows Shell PIDL & Explorer parse it cleanly.
+pub fn normalize_explorer_path(path: &Path) -> String {
+    let resolved = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    let raw = resolved.display().to_string().replace('/', "\\");
+    if let Some(rest) = raw.strip_prefix(r"\\?\UNC\") {
+        format!(r"\\{rest}")
+    } else if let Some(rest) = raw.strip_prefix(r"\\?\") {
+        rest.to_string()
+    } else {
+        raw
+    }
+}
+
+/// Opens Windows File Explorer and highlights the exact file (or opens the folder),
+/// running asynchronously on a worker thread via native `SHOpenFolderAndSelectItems`
+/// so paths containing spaces, parentheses, or commas never fall back to `Documents`.
+pub fn reveal_path_in_explorer(path: &Path) {
+    #[cfg(windows)]
+    {
+        let target = path.to_path_buf();
+        std::thread::spawn(move || {
+            use std::os::windows::process::CommandExt;
+            use std::process::Command;
+
+            const COINIT_APARTMENTTHREADED: u32 = 0x2;
+            const SW_SHOWNORMAL: i32 = 1;
+
+            let clean = normalize_explorer_path(&target);
+            let is_dir = target.is_dir();
+
+            unsafe {
+                let hr_com = CoInitializeEx(std::ptr::null(), COINIT_APARTMENTTHREADED);
+                let should_uninit = hr_com >= 0;
+
+                if is_dir {
+                    let op: Vec<u16> = "open\0".encode_utf16().collect();
+                    let wide: Vec<u16> = format!("{clean}\0").encode_utf16().collect();
+                    let res = ShellExecuteW(
+                        std::ptr::null_mut(),
+                        op.as_ptr(),
+                        wide.as_ptr(),
+                        std::ptr::null(),
+                        std::ptr::null(),
+                        SW_SHOWNORMAL,
+                    );
+                    if should_uninit {
+                        CoUninitialize();
+                    }
+                    if res > 32 {
+                        return;
+                    }
+                    let _ = Command::new("explorer.exe")
+                        .raw_arg(format!("\"{clean}\""))
+                        .spawn();
+                    return;
+                }
+
+                // File selection via official Shell PIDL API (cidl = 0 selects pidl itself in parent folder)
+                let wide: Vec<u16> = format!("{clean}\0").encode_utf16().collect();
+                let pidl = ILCreateFromPathW(wide.as_ptr());
+                if !pidl.is_null() {
+                    let hr = SHOpenFolderAndSelectItems(pidl, 0, std::ptr::null(), 0);
+                    ILFree(pidl);
+                    if should_uninit {
+                        CoUninitialize();
+                    }
+                    if hr >= 0 {
+                        return;
+                    }
+                } else if should_uninit {
+                    CoUninitialize();
+                }
+            }
+
+            // Fallback: use raw_arg so `/select,"C:\path with spaces\file.bin"` is NEVER wrapped as `"/select,..."`
+            if target.exists() {
+                let _ = Command::new("explorer.exe")
+                    .raw_arg(format!("/select,\"{clean}\""))
+                    .spawn();
+            } else if let Some(parent) = target.parent() {
+                let clean_parent = normalize_explorer_path(parent);
+                let _ = Command::new("explorer.exe")
+                    .raw_arg(format!("\"{clean_parent}\""))
+                    .spawn();
+            }
+        });
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = path;
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -310,20 +447,21 @@ mod tests {
     use std::time::{SystemTime, UNIX_EPOCH};
 
     #[test]
-    fn enumerates_files_and_dirs_via_find_first_file_ex() {
+    fn enumerates_files_and_normalizes_complex_explorer_paths() {
         let nanos = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .unwrap()
             .as_nanos();
-        let root = std::env::temp_dir().join(format!("bee_winfs_test_{nanos}"));
+        let root = std::env::temp_dir().join(format!("bee winfs (test, {nanos})"));
         fs::create_dir_all(root.join("SubFolder")).unwrap();
-        fs::write(root.join("sample.bin"), vec![9_u8; 4321]).unwrap();
+        let complex_file = root.join("All Games(select all and drag).rar");
+        fs::write(&complex_file, vec![9_u8; 4321]).unwrap();
 
         let mut found_file = None;
         let mut found_dir = false;
         for_each_dir_entry(&root, |entry| {
             let name = entry.name.to_string_lossy().to_string();
-            if name == "sample.bin" && entry.is_regular_file() {
+            if name == "All Games(select all and drag).rar" && entry.is_regular_file() {
                 found_file = Some(entry.size_bytes);
             } else if name == "SubFolder" && entry.is_real_dir() {
                 found_dir = true;
@@ -333,6 +471,10 @@ mod tests {
 
         assert_eq!(found_file, Some(4321));
         assert!(found_dir);
+
+        let norm = normalize_explorer_path(&complex_file);
+        assert!(!norm.starts_with(r"\\?\"));
+        assert!(norm.ends_with("All Games(select all and drag).rar"));
 
         let _ = fs::remove_dir_all(&root);
     }

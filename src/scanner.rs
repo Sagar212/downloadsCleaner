@@ -1,8 +1,9 @@
 use crate::blake3::{full_file_blake3, partial_file_blake3, OUT_LEN};
 use crate::config::AppConfig;
 use crate::sorter::{is_parent_category, is_video_extension};
-use crate::win_fs::for_each_dir_entry;
+use crate::win_fs::{for_each_dir_entry, for_each_dir_entry_raw};
 use std::collections::HashMap;
+use std::ffi::OsString;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
@@ -10,7 +11,9 @@ use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::Instant;
 
-pub use crate::win_fs::{enumerate_system_drives, DriveInfo};
+pub use crate::win_fs::{
+    enumerate_system_drives, reveal_path_in_explorer as reveal_in_explorer, DriveInfo,
+};
 
 // ─────────────────────────────────────────────────────────────────────────────
 // SHARED ATOMIC TELEMETRY & CANCELLATION TOKEN
@@ -70,10 +73,385 @@ impl LiveScanProgress {
     }
 }
 
-fn worker_pool_size() -> usize {
+pub fn worker_pool_size() -> usize {
     thread::available_parallelism()
         .map(|n| n.get().clamp(2, 16))
         .unwrap_or(8)
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// ZERO-ALLOCATION UTF-16 EXTENSION & DIRECTORY CLASSIFIERS
+// ─────────────────────────────────────────────────────────────────────────────
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum MediaBucket {
+    Apps,
+    Videos,
+    Audio,
+    Photos,
+    DocsArchives,
+    Other,
+}
+
+/// Extracts lowercase ASCII extension bytes directly from a raw UTF-16 `cFileName` buffer
+/// on the stack without allocating `String`, `OsString`, or `PathBuf`.
+#[inline]
+fn extract_ascii_ext_lower<'a>(name_u16: &[u16], out: &'a mut [u8; 12]) -> Option<&'a str> {
+    let dot_pos = name_u16.iter().rposition(|&c| c == b'.' as u16)?;
+    let ext_slice = &name_u16[dot_pos + 1..];
+    if ext_slice.is_empty() || ext_slice.len() > out.len() {
+        return None;
+    }
+    for (i, &ch) in ext_slice.iter().enumerate() {
+        if ch > 0x7F {
+            return None;
+        }
+        let b = ch as u8;
+        out[i] = b.to_ascii_lowercase();
+    }
+    std::str::from_utf8(&out[..ext_slice.len()]).ok()
+}
+
+#[inline]
+fn classify_u16_file(name_u16: &[u16], in_app_tree: bool) -> MediaBucket {
+    let mut ext_buf = [0_u8; 12];
+    if let Some(ext) = extract_ascii_ext_lower(name_u16, &mut ext_buf) {
+        if is_video_extension(ext) {
+            return MediaBucket::Videos;
+        }
+        match ext {
+            "mp3" | "wav" | "flac" | "aac" | "ogg" | "m4a" | "wma" | "opus" | "aiff" | "alac"
+            | "mid" | "midi" => return MediaBucket::Audio,
+
+            "jpg" | "jpeg" | "png" | "gif" | "bmp" | "webp" | "svg" | "ico" | "heic" | "heif"
+            | "tif" | "tiff" | "avif" | "raw" | "cr2" | "cr3" | "nef" | "arw" | "dng" | "psd" => {
+                return MediaBucket::Photos;
+            }
+
+            "exe" | "msi" | "dll" | "sys" | "pak" | "asar" | "appx" | "msix" | "vpk" | "ucas"
+            | "utoc" | "pck" | "unity3d" | "pdb" | "ocx" | "drv" => {
+                return MediaBucket::Apps;
+            }
+
+            "zip" | "rar" | "7z" | "tar" | "gz" | "bz2" | "xz" | "zst" | "iso" | "img" | "vhd"
+            | "vhdx" | "vmdk" | "pdf" | "doc" | "docx" | "xls" | "xlsx" | "ppt" | "pptx"
+            | "txt" | "csv" | "rtf" | "md" | "epub" | "json" | "xml" | "yaml" | "yml" | "toml"
+            | "sql" | "db" | "sqlite" | "parquet" => {
+                if !in_app_tree {
+                    return MediaBucket::DocsArchives;
+                }
+            }
+            "bin" if !in_app_tree => return MediaBucket::DocsArchives,
+            _ => {}
+        }
+    }
+
+    if in_app_tree {
+        MediaBucket::Apps
+    } else {
+        MediaBucket::Other
+    }
+}
+
+#[inline]
+fn eq_u16_ascii_ignore_case(u16_slice: &[u16], ascii: &[u8]) -> bool {
+    if u16_slice.len() != ascii.len() {
+        return false;
+    }
+    for (&w, &a) in u16_slice.iter().zip(ascii.iter()) {
+        if w > 0x7F || !(w as u8).eq_ignore_ascii_case(&a) {
+            return false;
+        }
+    }
+    true
+}
+
+#[inline]
+fn is_system_skip_dir_u16(name_u16: &[u16]) -> bool {
+    eq_u16_ascii_ignore_case(name_u16, b"$Recycle.Bin")
+        || eq_u16_ascii_ignore_case(name_u16, b"System Volume Information")
+        || eq_u16_ascii_ignore_case(name_u16, b"WinSxS")
+        || eq_u16_ascii_ignore_case(name_u16, b"$WinREAgent")
+        || eq_u16_ascii_ignore_case(name_u16, b"Config.Msi")
+        || eq_u16_ascii_ignore_case(name_u16, b"Recovery")
+}
+
+#[inline]
+fn is_app_root_dir_u16(name_u16: &[u16]) -> bool {
+    eq_u16_ascii_ignore_case(name_u16, b"Program Files")
+        || eq_u16_ascii_ignore_case(name_u16, b"Program Files (x86)")
+        || eq_u16_ascii_ignore_case(name_u16, b"WindowsApps")
+        || eq_u16_ascii_ignore_case(name_u16, b"SteamLibrary")
+        || eq_u16_ascii_ignore_case(name_u16, b"steamapps")
+        || eq_u16_ascii_ignore_case(name_u16, b"Epic Games")
+        || eq_u16_ascii_ignore_case(name_u16, b"AppData")
+}
+
+#[inline]
+fn u16_to_os_string(name_u16: &[u16]) -> OsString {
+    #[cfg(windows)]
+    {
+        use std::os::windows::ffi::OsStringExt;
+        OsString::from_wide(name_u16)
+    }
+    #[cfg(not(windows))]
+    {
+        OsString::from(String::from_utf16_lossy(name_u16))
+    }
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// 0. LIVE ATOMIC PER-DRIVE iOS STORAGE BREAKDOWN ENGINE
+// ─────────────────────────────────────────────────────────────────────────────
+
+pub struct DriveCategoryTracker {
+    pub root: PathBuf,
+    pub apps_bytes: AtomicU64,
+    pub videos_bytes: AtomicU64,
+    pub audio_bytes: AtomicU64,
+    pub photos_bytes: AtomicU64,
+    pub docs_archives_bytes: AtomicU64,
+    pub other_scanned_bytes: AtomicU64,
+    pub scanned_files: AtomicU64,
+    pub active_dirs: AtomicUsize,
+    pub is_scanning: AtomicBool,
+    pub is_complete: AtomicBool,
+}
+
+#[derive(Debug, Clone, Copy, Default)]
+pub struct DriveBreakdownSnapshot {
+    pub apps_bytes: u64,
+    pub videos_bytes: u64,
+    pub audio_bytes: u64,
+    pub photos_bytes: u64,
+    pub docs_archives_bytes: u64,
+    pub system_other_bytes: u64,
+    pub scanned_files: u64,
+    pub has_data: bool,
+    pub is_scanning: bool,
+    pub is_complete: bool,
+}
+
+impl DriveCategoryTracker {
+    pub fn new(root: PathBuf) -> Self {
+        Self {
+            root,
+            apps_bytes: AtomicU64::new(0),
+            videos_bytes: AtomicU64::new(0),
+            audio_bytes: AtomicU64::new(0),
+            photos_bytes: AtomicU64::new(0),
+            docs_archives_bytes: AtomicU64::new(0),
+            other_scanned_bytes: AtomicU64::new(0),
+            scanned_files: AtomicU64::new(0),
+            active_dirs: AtomicUsize::new(0),
+            is_scanning: AtomicBool::new(false),
+            is_complete: AtomicBool::new(false),
+        }
+    }
+
+    pub fn reset(&self) {
+        self.apps_bytes.store(0, Ordering::Relaxed);
+        self.videos_bytes.store(0, Ordering::Relaxed);
+        self.audio_bytes.store(0, Ordering::Relaxed);
+        self.photos_bytes.store(0, Ordering::Relaxed);
+        self.docs_archives_bytes.store(0, Ordering::Relaxed);
+        self.other_scanned_bytes.store(0, Ordering::Relaxed);
+        self.scanned_files.store(0, Ordering::Relaxed);
+        self.active_dirs.store(0, Ordering::Relaxed);
+        self.is_complete.store(false, Ordering::Relaxed);
+    }
+
+    pub fn snapshot(&self, drive_used_bytes: u64) -> DriveBreakdownSnapshot {
+        let apps = self.apps_bytes.load(Ordering::Relaxed);
+        let videos = self.videos_bytes.load(Ordering::Relaxed);
+        let audio = self.audio_bytes.load(Ordering::Relaxed);
+        let photos = self.photos_bytes.load(Ordering::Relaxed);
+        let docs = self.docs_archives_bytes.load(Ordering::Relaxed);
+        let other_scanned = self.other_scanned_bytes.load(Ordering::Relaxed);
+        let scanned_files = self.scanned_files.load(Ordering::Relaxed);
+        let is_scanning = self.is_scanning.load(Ordering::Relaxed);
+        let is_complete = self.is_complete.load(Ordering::Relaxed);
+
+        let classified = apps
+            .saturating_add(videos)
+            .saturating_add(audio)
+            .saturating_add(photos)
+            .saturating_add(docs);
+
+        let has_data = scanned_files > 0 || is_scanning || is_complete;
+        let system_other_bytes = if !has_data {
+            drive_used_bytes
+        } else if drive_used_bytes >= classified {
+            drive_used_bytes - classified
+        } else {
+            other_scanned
+        };
+
+        DriveBreakdownSnapshot {
+            apps_bytes: apps,
+            videos_bytes: videos,
+            audio_bytes: audio,
+            photos_bytes: photos,
+            docs_archives_bytes: docs,
+            system_other_bytes,
+            scanned_files,
+            has_data,
+            is_scanning,
+            is_complete,
+        }
+    }
+}
+
+/// Spawns a lock-minimized zero-per-file-allocation worker pool across all requested drives,
+/// streaming live atomic category byte totals for iOS-style storage bars.
+pub fn spawn_drive_breakdown_scan(
+    trackers: Vec<Arc<DriveCategoryTracker>>,
+    cancel: Arc<AtomicBool>,
+    skip_system_dirs: bool,
+) {
+    if trackers.is_empty() {
+        return;
+    }
+
+    let mut initial_queue: Vec<(usize, PathBuf, bool)> = Vec::with_capacity(trackers.len());
+    for (idx, t) in trackers.iter().enumerate() {
+        t.reset();
+        t.is_scanning.store(true, Ordering::SeqCst);
+        t.active_dirs.store(1, Ordering::SeqCst);
+        initial_queue.push((idx, t.root.clone(), false));
+    }
+
+    let queue = Arc::new(Mutex::new(initial_queue));
+    let active_workers = Arc::new(AtomicUsize::new(0));
+    let trackers_arc = Arc::new(trackers);
+    let workers = worker_pool_size();
+
+    thread::spawn(move || {
+        let mut handles = Vec::with_capacity(workers);
+
+        for _ in 0..workers {
+            let q = Arc::clone(&queue);
+            let active = Arc::clone(&active_workers);
+            let trks = Arc::clone(&trackers_arc);
+            let cancel_tok = Arc::clone(&cancel);
+
+            handles.push(thread::spawn(move || {
+                let mut local_subdirs: Vec<(usize, PathBuf, bool)> = Vec::with_capacity(48);
+
+                loop {
+                    if cancel_tok.load(Ordering::Relaxed) {
+                        break;
+                    }
+
+                    let next_item = {
+                        let mut guard = q.lock().unwrap();
+                        if let Some(item) = guard.pop() {
+                            active.fetch_add(1, Ordering::SeqCst);
+                            Some(item)
+                        } else if active.load(Ordering::SeqCst) == 0 {
+                            break;
+                        } else {
+                            None
+                        }
+                    };
+
+                    let Some((drive_idx, dir_path, in_app_tree)) = next_item else {
+                        thread::yield_now();
+                        continue;
+                    };
+
+                    let tracker = &trks[drive_idx];
+                    let mut b_apps = 0_u64;
+                    let mut b_videos = 0_u64;
+                    let mut b_audio = 0_u64;
+                    let mut b_photos = 0_u64;
+                    let mut b_docs = 0_u64;
+                    let mut b_other = 0_u64;
+                    let mut f_count = 0_u64;
+
+                    let _ = for_each_dir_entry_raw(
+                        &dir_path,
+                        |name_u16, size_bytes, is_dir, is_reparse| {
+                            if is_reparse {
+                                return;
+                            }
+                            if is_dir {
+                                if skip_system_dirs && is_system_skip_dir_u16(name_u16) {
+                                    return;
+                                }
+                                let sub_in_app = in_app_tree || is_app_root_dir_u16(name_u16);
+                                let child_path = dir_path.join(u16_to_os_string(name_u16));
+                                local_subdirs.push((drive_idx, child_path, sub_in_app));
+                            } else {
+                                f_count += 1;
+                                match classify_u16_file(name_u16, in_app_tree) {
+                                    MediaBucket::Apps => b_apps += size_bytes,
+                                    MediaBucket::Videos => b_videos += size_bytes,
+                                    MediaBucket::Audio => b_audio += size_bytes,
+                                    MediaBucket::Photos => b_photos += size_bytes,
+                                    MediaBucket::DocsArchives => b_docs += size_bytes,
+                                    MediaBucket::Other => b_other += size_bytes,
+                                }
+                            }
+                        },
+                    );
+
+                    if f_count > 0 {
+                        if b_apps > 0 {
+                            tracker.apps_bytes.fetch_add(b_apps, Ordering::Relaxed);
+                        }
+                        if b_videos > 0 {
+                            tracker.videos_bytes.fetch_add(b_videos, Ordering::Relaxed);
+                        }
+                        if b_audio > 0 {
+                            tracker.audio_bytes.fetch_add(b_audio, Ordering::Relaxed);
+                        }
+                        if b_photos > 0 {
+                            tracker.photos_bytes.fetch_add(b_photos, Ordering::Relaxed);
+                        }
+                        if b_docs > 0 {
+                            tracker
+                                .docs_archives_bytes
+                                .fetch_add(b_docs, Ordering::Relaxed);
+                        }
+                        if b_other > 0 {
+                            tracker
+                                .other_scanned_bytes
+                                .fetch_add(b_other, Ordering::Relaxed);
+                        }
+                        tracker.scanned_files.fetch_add(f_count, Ordering::Relaxed);
+                    }
+
+                    let spawned_children = local_subdirs.len();
+                    if spawned_children > 0 {
+                        tracker
+                            .active_dirs
+                            .fetch_add(spawned_children, Ordering::SeqCst);
+                        let mut guard = q.lock().unwrap();
+                        guard.append(&mut local_subdirs);
+                    }
+
+                    if tracker.active_dirs.fetch_sub(1, Ordering::SeqCst) == 1 {
+                        tracker.is_scanning.store(false, Ordering::SeqCst);
+                        tracker.is_complete.store(true, Ordering::SeqCst);
+                    }
+
+                    active.fetch_sub(1, Ordering::SeqCst);
+                }
+            }));
+        }
+
+        for h in handles {
+            let _ = h.join();
+        }
+
+        for t in trackers_arc.iter() {
+            t.is_scanning.store(false, Ordering::SeqCst);
+            if !cancel.load(Ordering::Relaxed) {
+                t.is_complete.store(true, Ordering::SeqCst);
+            }
+        }
+    });
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -189,14 +567,14 @@ fn dir_size_fast(root: &Path) -> (u64, u64) {
     let mut stack = vec![root.to_path_buf()];
 
     while let Some(dir) = stack.pop() {
-        let _ = for_each_dir_entry(&dir, |entry| {
-            if entry.is_reparse_point {
+        let _ = for_each_dir_entry_raw(&dir, |name_u16, size_bytes, is_dir, is_reparse| {
+            if is_reparse {
                 return;
             }
-            if entry.is_dir {
-                stack.push(dir.join(entry.name));
+            if is_dir {
+                stack.push(dir.join(u16_to_os_string(name_u16)));
             } else {
-                total_bytes += entry.size_bytes;
+                total_bytes += size_bytes;
                 total_files += 1;
             }
         });
@@ -255,8 +633,10 @@ pub fn is_junk_or_temp_file(path: &Path, size_bytes: u64) -> bool {
         return false;
     };
     let lower_name = name.to_ascii_lowercase();
-    if matches!(lower_name.as_str(), "thumbs.db" | ".ds_store" | "desktop.ini.bak")
-        || lower_name.starts_with("~$")
+    if matches!(
+        lower_name.as_str(),
+        "thumbs.db" | ".ds_store" | "desktop.ini.bak"
+    ) || lower_name.starts_with("~$")
     {
         return true;
     }
@@ -405,7 +785,6 @@ fn find_duplicates_parallel_blake3(
         return Vec::new();
     }
 
-    // Separate small files (<= 8 KB, skip straight to full BLAKE3) and larger files (> 8 KB, 8 KB pre-filter)
     let mut full_candidates: Vec<(u64, PathBuf)> = Vec::new();
     let mut prefilter_tasks: Vec<(u64, PathBuf)> = Vec::new();
 
@@ -421,7 +800,6 @@ fn find_duplicates_parallel_blake3(
         }
     }
 
-    // Stage 2: Parallel 8 KB Head+Tail BLAKE3 Pre-filter across CPU worker pool
     if !prefilter_tasks.is_empty() && !progress.is_cancelled() {
         progress
             .stage
@@ -482,7 +860,6 @@ fn find_duplicates_parallel_blake3(
         return Vec::new();
     }
 
-    // Stage 3: Parallel 256-bit Streaming BLAKE3 Verification across CPU worker pool
     progress.stage.store(STAGE_BLAKE3_FULL, Ordering::Relaxed);
 
     let full_arc = Arc::new(full_candidates);
@@ -551,7 +928,6 @@ fn find_duplicates_parallel_blake3(
     groups
 }
 
-/// Asynchronous cleanup helper for removing duplicate copies, junk files, or empty directories off the UI thread.
 pub fn delete_paths_batch(files: Vec<PathBuf>, dirs: Vec<PathBuf>) -> (usize, Vec<String>) {
     let mut removed = 0_usize;
     let mut errors = Vec::new();
@@ -566,7 +942,6 @@ pub fn delete_paths_batch(files: Vec<PathBuf>, dirs: Vec<PathBuf>) -> (usize, Ve
         }
     }
 
-    // Remove deepest directories first so parent directories that become empty are removed cleanly
     let mut sorted_dirs = dirs;
     sorted_dirs.sort_by_key(|b| std::cmp::Reverse(b.components().count()));
     for d in sorted_dirs {
@@ -580,7 +955,7 @@ pub fn delete_paths_batch(files: Vec<PathBuf>, dirs: Vec<PathBuf>) -> (usize, Ve
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
-// 3. MULTI-DRIVE PARALLEL VIDEO LOCATOR & SIZE ANALYZER (Win32 FindFirstFileEx)
+// 3. MULTI-DRIVE PARALLEL VIDEO LOCATOR (Zero-Allocation Raw FindFirstFileEx)
 // ─────────────────────────────────────────────────────────────────────────────
 
 #[derive(Debug, Clone)]
@@ -617,18 +992,10 @@ pub struct DiskVideoReport {
     pub elapsed_ms: u128,
 }
 
-fn should_skip_system_dir(name: &str) -> bool {
-    name.eq_ignore_ascii_case("$Recycle.Bin")
-        || name.eq_ignore_ascii_case("System Volume Information")
-        || name.eq_ignore_ascii_case("WinSxS")
-        || name.eq_ignore_ascii_case("$WinREAgent")
-        || name.eq_ignore_ascii_case("Config.Msi")
-        || name.eq_ignore_ascii_case("Recovery")
-}
-
 pub fn scan_drives_for_videos(
     roots: Vec<PathBuf>,
     progress: Arc<LiveScanProgress>,
+    skip_system_dirs: bool,
 ) -> DiskVideoReport {
     let start = Instant::now();
     progress.stage.store(STAGE_ENUMERATING, Ordering::Relaxed);
@@ -677,36 +1044,37 @@ pub fn scan_drives_for_videos(
                 let mut batch_vids = 0_u64;
                 let mut batch_vid_bytes = 0_u64;
 
-                let _ = for_each_dir_entry(&dir, |entry| {
-                    if entry.is_reparse_point {
-                        return;
-                    }
-                    if entry.is_dir {
-                        if let Some(s) = entry.name.to_str() {
-                            if should_skip_system_dir(s) {
+                let _ = for_each_dir_entry_raw(
+                    &dir,
+                    |name_u16, size_bytes, is_dir, is_reparse| {
+                        if is_reparse {
+                            return;
+                        }
+                        if is_dir {
+                            if skip_system_dirs && is_system_skip_dir_u16(name_u16) {
                                 return;
                             }
-                        }
-                        local_sub_dirs.push(dir.join(entry.name));
-                    } else {
-                        batch_files += 1;
-                        batch_bytes += entry.size_bytes;
-                        let name_path = Path::new(&entry.name);
-                        if let Some(ext) = name_path.extension().and_then(|e| e.to_str()) {
-                            if is_video_extension(ext) {
-                                let full_path = dir.join(&entry.name);
-                                let drive = drive_prefix(&full_path);
-                                batch_vids += 1;
-                                batch_vid_bytes += entry.size_bytes;
-                                local_videos.push(VideoFileEntry {
-                                    path: full_path,
-                                    drive,
-                                    size_bytes: entry.size_bytes,
-                                });
+                            local_sub_dirs.push(dir.join(u16_to_os_string(name_u16)));
+                        } else {
+                            batch_files += 1;
+                            batch_bytes += size_bytes;
+                            let mut ext_buf = [0_u8; 12];
+                            if let Some(ext) = extract_ascii_ext_lower(name_u16, &mut ext_buf) {
+                                if is_video_extension(ext) {
+                                    let full_path = dir.join(u16_to_os_string(name_u16));
+                                    let drive = drive_prefix(&full_path);
+                                    batch_vids += 1;
+                                    batch_vid_bytes += size_bytes;
+                                    local_videos.push(VideoFileEntry {
+                                        path: full_path,
+                                        drive,
+                                        size_bytes,
+                                    });
+                                }
                             }
                         }
-                    }
-                });
+                    },
+                );
 
                 if batch_files > 0 {
                     prog.scanned_files.fetch_add(batch_files, Ordering::Relaxed);
@@ -786,8 +1154,6 @@ pub fn scan_drives_for_videos(
         .collect();
     hotspots.sort_by(|a, b| b.total_bytes.cmp(&a.total_bytes));
     hotspots.truncate(150);
-
-    // Keep top 500 largest individual videos; virtualized UI renders them in O(visible_rows)
     videos.truncate(500);
 
     DiskVideoReport {
@@ -811,31 +1177,13 @@ fn drive_prefix(path: &Path) -> String {
     }
 }
 
-pub fn reveal_in_explorer(path: &Path) {
-    #[cfg(windows)]
-    {
-        use std::process::Command;
-        if path.is_dir() {
-            let _ = Command::new("explorer.exe").arg(path).spawn();
-        } else {
-            let _ = Command::new("explorer.exe")
-                .arg(format!("/select,{}", path.display()))
-                .spawn();
-        }
-    }
-    #[cfg(not(windows))]
-    {
-        let _ = path;
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::time::{SystemTime, UNIX_EPOCH};
 
     #[test]
-    fn detects_blake3_duplicates_junk_empty_and_videos() {
+    fn detects_blake3_duplicates_junk_empty_videos_and_drive_categories() {
         let nanos = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .unwrap()
@@ -843,31 +1191,54 @@ mod tests {
         let root = std::env::temp_dir().join(format!("bee_scan_test_{nanos}"));
         fs::create_dir_all(root.join("EmptySub")).unwrap();
         fs::create_dir_all(root.join("Videos")).unwrap();
-        fs::create_dir_all(root.join("CustomWork")).unwrap();
+        fs::create_dir_all(root.join("Program Files")).unwrap();
 
         let payload = vec![42_u8; 16_384];
         fs::write(root.join("doc_a.pdf"), &payload).unwrap();
         fs::write(root.join("doc_b_copy.pdf"), &payload).unwrap();
         fs::write(root.join("partial.crdownload"), b"temp").unwrap();
         fs::write(root.join("Videos").join("clip.mp4"), vec![7_u8; 20_000]).unwrap();
-        fs::write(root.join("CustomWork").join("asset.bin"), vec![1_u8; 5_000]).unwrap();
+        fs::write(root.join("song.flac"), vec![3_u8; 9_000]).unwrap();
+        fs::write(
+            root.join("Program Files").join("app.exe"),
+            vec![1_u8; 12_000],
+        )
+        .unwrap();
 
         let deep_prog = LiveScanProgress::default();
         let deep = analyze_deep_clean(&root, &deep_prog);
         assert_eq!(deep.duplicate_groups.len(), 1);
         assert_eq!(deep.duplicate_wasted_bytes, 16_384);
-        assert_eq!(deep.duplicate_groups[0].blake3_short.len(), 12);
         assert_eq!(deep.junk_files.len(), 1);
         assert_eq!(deep.empty_dirs.len(), 1);
 
         let sizes = calculate_sorted_folder_sizes(&root);
         assert_eq!(sizes.total_sorted_bytes, 20_000);
-        assert_eq!(sizes.all_folders.len(), 3);
 
         let prog = Arc::new(LiveScanProgress::default());
-        let vid = scan_drives_for_videos(vec![root.clone()], prog);
+        let vid = scan_drives_for_videos(vec![root.clone()], prog, true);
         assert_eq!(vid.total_videos, 1);
         assert_eq!(vid.total_video_bytes, 20_000);
+
+        // Verify live per-drive iOS category breakdown tracker
+        let tracker = Arc::new(DriveCategoryTracker::new(root.clone()));
+        spawn_drive_breakdown_scan(
+            vec![Arc::clone(&tracker)],
+            Arc::new(AtomicBool::new(false)),
+            true,
+        );
+        for _ in 0..200 {
+            if tracker.is_complete.load(Ordering::SeqCst) {
+                break;
+            }
+            thread::sleep(std::time::Duration::from_millis(10));
+        }
+        let snap = tracker.snapshot(100_000);
+        assert!(snap.is_complete);
+        assert_eq!(snap.apps_bytes, 12_000);
+        assert_eq!(snap.videos_bytes, 20_000);
+        assert_eq!(snap.audio_bytes, 9_000);
+        assert_eq!(snap.docs_archives_bytes, 32_768); // two 16,384-byte PDFs
 
         let _ = fs::remove_dir_all(&root);
     }

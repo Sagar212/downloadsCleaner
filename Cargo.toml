@@ -1,6 +1,6 @@
 [package]
 name = "BeeCleaner"
-version = "1.0.2"
+version = "1.0.3"
 edition = "2021"
 description = "BeeCleaner - Minimal high-speed Windows folder sorter, cleaner, and disk video analyzer"
 

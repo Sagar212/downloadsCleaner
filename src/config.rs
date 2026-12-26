@@ -14,17 +14,29 @@ pub enum GlassTheme {
     BlackGlass,
 }
 
+fn default_true() -> bool {
+    true
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AppConfig {
     /// Optional user-selected default folder. If None, uses the folder where BeeCleaner.exe is kept.
     pub default_folder: Option<PathBuf>,
     /// Put files into Category\ext\ (true) or flat Category\ (false).
+    #[serde(default = "default_true")]
     pub group_by_extension_subfolder: bool,
     /// Also move existing extension/other folders into their parent category or Folders\.
+    #[serde(default = "default_true")]
     pub organize_subfolders: bool,
-    /// Selected UI glass theme (WhiteGlass or BlackGlass).
+    /// Selected UI Fluent Mica theme (Light or Dark).
     #[serde(default)]
     pub theme: GlassTheme,
+    /// Automatically analyze per-drive category breakdown (Apps, Videos, Music, Photos, Docs) on startup.
+    #[serde(default = "default_true")]
+    pub auto_analyze_drives: bool,
+    /// Skip protected Windows system directories ($Recycle.Bin, WinSxS, System Volume Information) during drive scans.
+    #[serde(default = "default_true")]
+    pub skip_system_dirs: bool,
 }
 
 impl Default for AppConfig {
@@ -34,6 +46,8 @@ impl Default for AppConfig {
             group_by_extension_subfolder: true,
             organize_subfolders: true,
             theme: GlassTheme::BlackGlass,
+            auto_analyze_drives: true,
+            skip_system_dirs: true,
         }
     }
 }

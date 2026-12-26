@@ -1,24 +1,33 @@
 use crate::config::{AppConfig, GlassTheme};
 use crate::scanner::{
     analyze_deep_clean, calculate_sorted_folder_sizes, delete_paths_batch, enumerate_system_drives,
-    reveal_in_explorer, scan_drives_for_videos, CategorySizeStat, DeepCleanReport, DiskVideoReport,
-    DriveInfo, FolderSizeReport, LiveScanProgress,
+    reveal_in_explorer, scan_drives_for_videos, spawn_drive_breakdown_scan, worker_pool_size,
+    CategorySizeStat, DeepCleanReport, DiskVideoReport, DriveBreakdownSnapshot,
+    DriveCategoryTracker, DriveInfo, FolderSizeReport, LiveScanProgress,
 };
 use crate::sorter::{
     execute_plan, format_bytes, scan_directory, undo_moves, ExecutedMove, RunResult, ScanReport,
 };
 use crate::theme::{
-    acrylic_panel, apply_egui_visuals, bold_font, fluent_button, fluent_nav_item, fluent_pill_tab,
-    fluent_quick_action_card, fluent_toggle_switch, frosted_card, install_windows_fonts,
-    mono_font, paint_bee_logo, paint_fluent_icon, paint_fluent_meter, paint_mica_canvas,
-    primary_fluent_cta, regular_font, render_live_scan_banner, semibold_font, solid_table_frame,
-    sun_moon_icon_toggle, FluentIcon, FluentPalette,
+    acrylic_panel, apply_egui_visuals, bold_font, fluent_button, fluent_icon_button,
+    fluent_nav_item, fluent_pill_tab, fluent_quick_action_card, fluent_table_action_button,
+    fluent_toggle_switch, frosted_card, install_windows_fonts, mono_font, paint_bee_logo,
+    paint_fluent_icon, paint_fluent_meter, paint_ios_segmented_bar, paint_mica_canvas,
+    primary_fluent_cta, regular_font, render_live_scan_banner, render_storage_legend_chip,
+    semibold_font, solid_table_frame, sun_moon_icon_toggle, FluentIcon, FluentPalette,
+    StorageSegment,
 };
 use eframe::egui::{self, Color32, CornerRadius, Frame, Margin, RichText, Sense, Stroke, Vec2};
+use std::collections::HashMap;
 use std::path::PathBuf;
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{mpsc, Arc};
 use std::thread;
+
+const TABLE_ROW_HEIGHT: f32 = 34.0;
+const TABLE_COL_TAG_W: f32 = 88.0;
+const TABLE_COL_GAP: f32 = 16.0;
+const TABLE_COL_ACTION_W: f32 = 62.0;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ActiveView {
@@ -27,6 +36,7 @@ enum ActiveView {
     Sizes,
     Clean,
     Videos,
+    Settings,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -68,9 +78,12 @@ pub struct BeeCleanerApp {
     target_dir: PathBuf,
     using_default_folder: bool,
 
-    // Async System Drives Snapshot (for Dashboard & Videos)
+    // Async System Drives + Live Per-Drive iOS Category Breakdown
     drives: Vec<DriveInfo>,
     drives_rx: Option<mpsc::Receiver<Vec<DriveInfo>>>,
+    drive_trackers: HashMap<String, Arc<DriveCategoryTracker>>,
+    drive_scan_cancel: Option<Arc<AtomicBool>>,
+    initial_drive_scan_launched: bool,
 
     // Async Folder Sorter
     scan: ScanReport,
@@ -119,6 +132,9 @@ impl BeeCleanerApp {
             using_default_folder,
             drives: Vec::new(),
             drives_rx: None,
+            drive_trackers: HashMap::new(),
+            drive_scan_cancel: None,
+            initial_drive_scan_launched: false,
             scan: ScanReport::default(),
             sort_scan_rx: None,
             sort_op_rx: None,
@@ -143,7 +159,6 @@ impl BeeCleanerApp {
             applied_dwm_theme: None,
         };
 
-        // Non-blocking startup snapshots: zero filesystem calls on UI thread
         app.trigger_drives_refresh();
         app.trigger_sort_scan(true);
         app.trigger_size_calculation();
@@ -162,6 +177,59 @@ impl BeeCleanerApp {
             let drives = enumerate_system_drives();
             let _ = tx.send(drives);
         });
+    }
+
+    fn is_any_drive_breakdown_scanning(&self) -> bool {
+        self.drive_trackers
+            .values()
+            .any(|t| t.is_scanning.load(Ordering::Relaxed))
+    }
+
+    fn trigger_all_drives_breakdown(&mut self) {
+        if self.drives.is_empty() {
+            return;
+        }
+        if let Some(ref cancel) = self.drive_scan_cancel {
+            cancel.store(true, Ordering::Relaxed);
+        }
+        let cancel = Arc::new(AtomicBool::new(false));
+        self.drive_scan_cancel = Some(Arc::clone(&cancel));
+
+        let mut trackers = Vec::with_capacity(self.drives.len());
+        for d in &self.drives {
+            let tracker = self
+                .drive_trackers
+                .entry(d.letter.clone())
+                .or_insert_with(|| {
+                    Arc::new(DriveCategoryTracker::new(d.root.clone()))
+                })
+                .clone();
+            trackers.push(tracker);
+        }
+
+        spawn_drive_breakdown_scan(trackers, cancel, self.config.skip_system_dirs);
+    }
+
+    fn trigger_single_drive_breakdown(&mut self, letter: &str, root: PathBuf) {
+        let tracker = self
+            .drive_trackers
+            .entry(letter.to_string())
+            .or_insert_with(|| Arc::new(DriveCategoryTracker::new(root)))
+            .clone();
+        if tracker.is_scanning.load(Ordering::Relaxed) {
+            return;
+        }
+        let cancel = Arc::new(AtomicBool::new(false));
+        if self.drive_scan_cancel.is_none() {
+            self.drive_scan_cancel = Some(Arc::clone(&cancel));
+        }
+        spawn_drive_breakdown_scan(vec![tracker], cancel, self.config.skip_system_dirs);
+    }
+
+    fn stop_drive_breakdown(&mut self) {
+        if let Some(ref cancel) = self.drive_scan_cancel {
+            cancel.store(true, Ordering::Relaxed);
+        }
     }
 
     fn trigger_sort_scan(&mut self, clear_log: bool) {
@@ -256,12 +324,13 @@ impl BeeCleanerApp {
         }
         let progress = Arc::new(LiveScanProgress::default());
         let prog_worker = Arc::clone(&progress);
+        let skip_sys = self.config.skip_system_dirs;
         let (tx, rx) = mpsc::channel();
         self.video_progress = Some(progress);
         self.video_rx = Some(rx);
 
         thread::spawn(move || {
-            let report = scan_drives_for_videos(roots, prog_worker);
+            let report = scan_drives_for_videos(roots, prog_worker, skip_sys);
             let _ = tx.send(report);
         });
     }
@@ -277,12 +346,27 @@ impl BeeCleanerApp {
     }
 
     fn poll_background_jobs(&mut self, ctx: &egui::Context) {
-        let mut active = false;
+        let mut active = self.is_any_drive_breakdown_scanning();
 
         if let Some(ref rx) = self.drives_rx {
             if let Ok(drives) = rx.try_recv() {
+                for d in &drives {
+                    self.drive_trackers
+                        .entry(d.letter.clone())
+                        .or_insert_with(|| {
+                            Arc::new(DriveCategoryTracker::new(d.root.clone()))
+                        });
+                }
                 self.drives = drives;
                 self.drives_rx = None;
+
+                if !self.initial_drive_scan_launched {
+                    self.initial_drive_scan_launched = true;
+                    if self.config.auto_analyze_drives {
+                        self.trigger_all_drives_breakdown();
+                        active = true;
+                    }
+                }
             } else {
                 active = true;
             }
@@ -441,7 +525,7 @@ impl BeeCleanerApp {
         }
 
         if active {
-            ctx.request_repaint_after(std::time::Duration::from_millis(33));
+            ctx.request_repaint_after(std::time::Duration::from_millis(50));
         }
     }
 }
@@ -468,10 +552,10 @@ impl eframe::App for BeeCleanerApp {
                 paint_mica_canvas(ui, ctx.screen_rect(), &p);
             });
 
-        // Layer 2: Acrylic Left Navigation Sidebar (PowerToys / Win11 Fluent Shell)
+        // Layer 2: Acrylic Left Navigation Sidebar
         egui::SidePanel::left("fluent_sidebar")
             .resizable(false)
-            .exact_width(204.0)
+            .exact_width(208.0)
             .frame(
                 Frame::new()
                     .fill(p.acrylic_fill)
@@ -504,6 +588,7 @@ impl eframe::App for BeeCleanerApp {
                     ActiveView::Sizes => self.render_sizes_view(ui, &p),
                     ActiveView::Clean => self.render_clean_view(ui, &p),
                     ActiveView::Videos => self.render_videos_view(ui, &p),
+                    ActiveView::Settings => self.render_settings_view(ui, &p),
                 }
             });
     }
@@ -511,7 +596,7 @@ impl eframe::App for BeeCleanerApp {
 
 impl BeeCleanerApp {
     fn render_sidebar(&mut self, ui: &mut egui::Ui, p: &FluentPalette) {
-        // Brand Header + Minimal Icon-Only Sun/Moon Toggle
+        // Top Brand Header + Minimal Icon-Only Sun/Moon Toggle
         ui.horizontal(|ui| {
             paint_bee_logo(ui, 32.0, p);
             ui.vertical(|ui| {
@@ -631,7 +716,7 @@ impl BeeCleanerApp {
             self.view = ActiveView::Videos;
         }
 
-        // Bottom Target Folder & Engine Telemetry Footer
+        // Bottom Footer: Target Folder Capsule + Settings Gear Icon Button
         ui.with_layout(egui::Layout::bottom_up(egui::Align::LEFT), |ui| {
             let folder_name = self
                 .target_dir
@@ -643,47 +728,123 @@ impl BeeCleanerApp {
             Frame::new()
                 .fill(p.frosted_fill)
                 .stroke(Stroke::new(1.0_f32, p.frosted_border))
-                .corner_radius(CornerRadius::same(9))
+                .corner_radius(CornerRadius::same(10))
                 .inner_margin(Margin::symmetric(10, 8))
                 .show(ui, |ui| {
                     ui.set_width(ui.available_width());
-                    ui.spacing_mut().item_spacing.y = 2.0;
                     ui.horizontal(|ui| {
-                        let mode = if self.using_default_folder {
-                            "PINNED FOLDER"
-                        } else {
-                            "AUTO FOLDER"
-                        };
-                        ui.label(
-                            RichText::new(mode)
-                                .font(semibold_font(9.5))
-                                .color(p.accent_text),
-                        );
+                        let text_w = (ui.available_width() - 40.0).max(60.0);
+                        ui.allocate_ui(Vec2::new(text_w, 34.0), |ui| {
+                            ui.vertical(|ui| {
+                                ui.spacing_mut().item_spacing.y = 1.0;
+                                let mode = if self.using_default_folder {
+                                    "PINNED FOLDER"
+                                } else {
+                                    "AUTO FOLDER"
+                                };
+                                ui.label(
+                                    RichText::new(mode)
+                                        .font(semibold_font(9.5))
+                                        .color(p.accent_text),
+                                );
+                                ui.add(
+                                    egui::Label::new(
+                                        RichText::new(folder_name)
+                                            .font(mono_font(11.0))
+                                            .color(p.text_primary),
+                                    )
+                                    .truncate(),
+                                );
+                            });
+                        });
+
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if fluent_icon_button(
+                                ui,
+                                p,
+                                "sidebar_settings_gear",
+                                FluentIcon::Settings,
+                                self.view == ActiveView::Settings,
+                            )
+                            .on_hover_text("Configure BeeCleaner settings")
+                            .clicked()
+                            {
+                                self.view = ActiveView::Settings;
+                            }
+                        });
                     });
-                    ui.add(
-                        egui::Label::new(
-                            RichText::new(folder_name)
-                                .font(mono_font(11.0))
-                                .color(p.text_primary),
-                        )
-                        .truncate(),
-                    );
-                    ui.label(
-                        RichText::new("Win32 FindFirstFileEx • BLAKE3")
-                            .font(regular_font(10.0))
-                            .color(p.text_muted),
-                    );
                 });
+
+            ui.add_space(4.0);
+            if fluent_nav_item(
+                ui,
+                p,
+                FluentIcon::Settings,
+                "Settings",
+                None,
+                self.view == ActiveView::Settings,
+            )
+            .clicked()
+            {
+                self.view = ActiveView::Settings;
+            }
+
+            let (sep, _) =
+                ui.allocate_exact_size(Vec2::new(ui.available_width(), 1.0), Sense::hover());
+            ui.painter().rect_filled(sep, CornerRadius::ZERO, p.divider);
+            ui.add_space(4.0);
         });
     }
 
-    // ── VIEW 1: DASHBOARD (SYSTEM OVERVIEW) ────────────────────────────────────
+    // ── VIEW 1: DASHBOARD (5.00 TB STORAGE POOL + PER-DRIVE iOS BARS) ──────────
 
     fn render_dashboard_view(&mut self, ui: &mut egui::Ui, p: &FluentPalette) {
+        let drive_scanning = self.is_any_drive_breakdown_scanning();
+
+        // Collect live atomic category snapshots across all mounted drives
+        let mut drive_snaps: Vec<(DriveInfo, DriveBreakdownSnapshot)> =
+            Vec::with_capacity(self.drives.len());
+        let mut agg = DriveBreakdownSnapshot::default();
+        let mut total_storage = 0_u64;
+        let mut total_free = 0_u64;
+
+        for d in &self.drives {
+            total_storage = total_storage.saturating_add(d.total_bytes);
+            total_free = total_free.saturating_add(d.free_bytes);
+            let snap = self
+                .drive_trackers
+                .get(&d.letter)
+                .map(|t| t.snapshot(d.used_bytes()))
+                .unwrap_or_else(|| DriveBreakdownSnapshot {
+                    system_other_bytes: d.used_bytes(),
+                    ..Default::default()
+                });
+            agg.apps_bytes += snap.apps_bytes;
+            agg.videos_bytes += snap.videos_bytes;
+            agg.audio_bytes += snap.audio_bytes;
+            agg.photos_bytes += snap.photos_bytes;
+            agg.docs_archives_bytes += snap.docs_archives_bytes;
+            agg.system_other_bytes += snap.system_other_bytes;
+            agg.scanned_files += snap.scanned_files;
+            agg.has_data |= snap.has_data;
+            drive_snaps.push((d.clone(), snap));
+        }
+
+        let total_used = total_storage.saturating_sub(total_free);
+        let overall_pct = if total_storage > 0 {
+            (total_used as f64 / total_storage as f64 * 100.0) as f32
+        } else {
+            0.0
+        };
+
+        let mut trigger_all_drives = false;
+        let mut stop_drives = false;
+        let mut single_drive_trigger: Option<(String, PathBuf)> = None;
+
         egui::ScrollArea::vertical()
             .auto_shrink([false; 2])
             .show(ui, |ui| {
-                // Header
+                // Top Page Title + Action Controls
                 ui.horizontal(|ui| {
                     ui.vertical(|ui| {
                         ui.spacing_mut().item_spacing.y = 1.0;
@@ -693,7 +854,7 @@ impl BeeCleanerApp {
                                 .color(p.text_primary),
                         );
                         ui.label(
-                            RichText::new("SYSTEM OVERVIEW")
+                            RichText::new("SYSTEM STORAGE & CLEANUP OVERVIEW")
                                 .font(semibold_font(10.5))
                                 .color(p.text_muted),
                         );
@@ -719,17 +880,31 @@ impl BeeCleanerApp {
                             self.trigger_sort_scan(false);
                         }
 
-                        if fluent_button(ui, p, "Refresh Drives", Vec2::new(110.0, 32.0), true)
-                            .clicked()
+                        if drive_scanning {
+                            if fluent_button(ui, p, "Stop Breakdown", Vec2::new(118.0, 32.0), true)
+                                .clicked()
+                            {
+                                stop_drives = true;
+                            }
+                        } else if fluent_button(
+                            ui,
+                            p,
+                            "Scan Categories",
+                            Vec2::new(122.0, 32.0),
+                            !self.drives.is_empty(),
+                        )
+                        .on_hover_text(
+                            "Scan Apps, Videos, Music, Photos & Archives across all drives",
+                        )
+                        .clicked()
                         {
-                            self.trigger_drives_refresh();
+                            trigger_all_drives = true;
                         }
                     });
                 });
 
                 ui.add_space(12.0);
 
-                // Live scan banner if Deep Clean is running from Dashboard
                 if let Some(ref prog) = self.deep_progress.clone() {
                     let files = prog.scanned_files.load(Ordering::Relaxed);
                     let bytes = prog.scanned_bytes.load(Ordering::Relaxed);
@@ -744,10 +919,11 @@ impl BeeCleanerApp {
                     ui.add_space(12.0);
                 }
 
-                // Top Hero KPI Row: Total Storage + Potential Cleanup
-                let total_storage: u64 = self.drives.iter().map(|d| d.total_bytes).sum();
-                let total_free: u64 = self.drives.iter().map(|d| d.free_bytes).sum();
-                let total_used = total_storage.saturating_sub(total_free);
+                // ── HERO ROW: 5.00 TB STORAGE POOL CARD (63%) + POTENTIAL CLEANUP (37%) ──
+                let gap = 12.0;
+                let total_w = ui.available_width();
+                let pool_w = ((total_w - gap) * 0.63).max(280.0);
+                let clean_w = (total_w - gap - pool_w).max(180.0);
 
                 let deep_reclaim = self
                     .deep_report
@@ -756,112 +932,324 @@ impl BeeCleanerApp {
                     .unwrap_or(0);
                 let unsorted_items = self.scan.file_count + self.scan.folder_count;
 
-                let gap = 12.0;
-                let half_w = ((ui.available_width() - gap) * 0.5).max(200.0);
-
                 ui.horizontal(|ui| {
                     ui.spacing_mut().item_spacing.x = gap;
 
-                    // KPI 1: Total Storage
-                    ui.allocate_ui(Vec2::new(half_w, 96.0), |ui| {
+                    // LEFT HERO CARD: Multi-Drive System Storage Pool (e.g. 5.00 TB • 5 drives)
+                    ui.allocate_ui(Vec2::new(pool_w, 152.0), |ui| {
                         frosted_card(ui, p, |ui| {
                             ui.set_width(ui.available_width());
-                            ui.spacing_mut().item_spacing.y = 4.0;
-                            ui.label(
-                                RichText::new(format_bytes(total_storage))
-                                    .font(bold_font(25.0))
-                                    .color(p.text_primary),
+                            ui.set_min_height(124.0);
+
+                            // Eyebrow + Drive Count Pill + % Used Pill
+                            ui.horizontal(|ui| {
+                                ui.label(
+                                    RichText::new("TOTAL STORAGE POOL")
+                                        .font(semibold_font(10.5))
+                                        .color(p.text_muted),
+                                );
+
+                                Frame::new()
+                                    .fill(p.solid_fill)
+                                    .stroke(Stroke::new(1.0_f32, p.solid_border))
+                                    .corner_radius(CornerRadius::same(5))
+                                    .inner_margin(Margin::symmetric(7, 2))
+                                    .show(ui, |ui| {
+                                        let cnt = self.drives.len();
+                                        let word = if cnt == 1 { "drive" } else { "drives" };
+                                        ui.label(
+                                            RichText::new(format!("{cnt} {word}"))
+                                                .font(semibold_font(10.5))
+                                                .color(p.text_secondary),
+                                        );
+                                    });
+
+                                ui.with_layout(
+                                    egui::Layout::right_to_left(egui::Align::Center),
+                                    |ui| {
+                                        Frame::new()
+                                            .fill(p.accent_subtle_fill)
+                                            .stroke(Stroke::new(1.0_f32, p.accent_subtle_border))
+                                            .corner_radius(CornerRadius::same(6))
+                                            .inner_margin(Margin::symmetric(8, 2))
+                                            .show(ui, |ui| {
+                                                ui.label(
+                                                    RichText::new(format!("{overall_pct:.1}% used"))
+                                                        .font(semibold_font(11.0))
+                                                        .color(p.accent_text),
+                                                );
+                                            });
+                                    },
+                                );
+                            });
+
+                            ui.add_space(6.0);
+
+                            // Main Capacity Row: Giant "5.00 TB" on left + Structured Used / Free blocks on right
+                            ui.horizontal(|ui| {
+                                ui.vertical(|ui| {
+                                    ui.spacing_mut().item_spacing.y = 1.0;
+                                    ui.label(
+                                        RichText::new(format_bytes(total_storage))
+                                            .font(bold_font(28.0))
+                                            .color(p.text_primary),
+                                    );
+                                    ui.label(
+                                        RichText::new("Combined volume capacity")
+                                            .font(regular_font(11.5))
+                                            .color(p.text_muted),
+                                    );
+                                });
+
+                                ui.with_layout(
+                                    egui::Layout::right_to_left(egui::Align::Center),
+                                    |ui| {
+                                        // Free block
+                                        Frame::new()
+                                            .fill(p.table_bg)
+                                            .stroke(Stroke::new(1.0_f32, p.table_border))
+                                            .corner_radius(CornerRadius::same(8))
+                                            .inner_margin(Margin::symmetric(10, 6))
+                                            .show(ui, |ui| {
+                                                ui.vertical(|ui| {
+                                                    ui.spacing_mut().item_spacing.y = 1.0;
+                                                    ui.label(
+                                                        RichText::new("AVAILABLE")
+                                                            .font(semibold_font(9.5))
+                                                            .color(p.success),
+                                                    );
+                                                    ui.label(
+                                                        RichText::new(format_bytes(total_free))
+                                                            .font(semibold_font(13.5))
+                                                            .color(p.text_primary),
+                                                    );
+                                                });
+                                            });
+
+                                        // Used block
+                                        Frame::new()
+                                            .fill(p.table_bg)
+                                            .stroke(Stroke::new(1.0_f32, p.table_border))
+                                            .corner_radius(CornerRadius::same(8))
+                                            .inner_margin(Margin::symmetric(10, 6))
+                                            .show(ui, |ui| {
+                                                ui.vertical(|ui| {
+                                                    ui.spacing_mut().item_spacing.y = 1.0;
+                                                    ui.label(
+                                                        RichText::new("USED SPACE")
+                                                            .font(semibold_font(9.5))
+                                                            .color(p.accent_text),
+                                                    );
+                                                    ui.label(
+                                                        RichText::new(format_bytes(total_used))
+                                                            .font(semibold_font(13.5))
+                                                            .color(p.text_primary),
+                                                    );
+                                                });
+                                            });
+                                    },
+                                );
+                            });
+
+                            ui.add_space(10.0);
+
+                            // Aggregated System-Wide iOS Multi-Segment Storage Bar
+                            let pool_segments = [
+                                StorageSegment {
+                                    color: p.seg_apps,
+                                    bytes: agg.apps_bytes,
+                                },
+                                StorageSegment {
+                                    color: p.seg_videos,
+                                    bytes: agg.videos_bytes,
+                                },
+                                StorageSegment {
+                                    color: p.seg_audio,
+                                    bytes: agg.audio_bytes,
+                                },
+                                StorageSegment {
+                                    color: p.seg_photos,
+                                    bytes: agg.photos_bytes,
+                                },
+                                StorageSegment {
+                                    color: p.seg_docs,
+                                    bytes: agg.docs_archives_bytes,
+                                },
+                                StorageSegment {
+                                    color: p.seg_system,
+                                    bytes: agg.system_other_bytes,
+                                },
+                            ];
+                            paint_ios_segmented_bar(
+                                ui,
+                                p,
+                                "pool_ios_bar",
+                                total_storage,
+                                &pool_segments,
+                                10.0,
                             );
-                            ui.label(
-                                RichText::new("Total storage")
-                                    .font(semibold_font(12.5))
-                                    .color(p.text_secondary),
-                            );
-                            ui.label(
-                                RichText::new(format!(
-                                    "{} used  •  {} free ({} drives)",
-                                    format_bytes(total_used),
-                                    format_bytes(total_free),
-                                    self.drives.len()
-                                ))
-                                .font(mono_font(11.0))
-                                .color(p.text_muted),
-                            );
+
+                            ui.add_space(6.0);
+                            ui.horizontal_wrapped(|ui| {
+                                ui.spacing_mut().item_spacing = Vec2::new(12.0, 4.0);
+                                render_storage_legend_chip(
+                                    ui,
+                                    p,
+                                    p.seg_apps,
+                                    "Apps",
+                                    &format_bytes(agg.apps_bytes),
+                                );
+                                render_storage_legend_chip(
+                                    ui,
+                                    p,
+                                    p.seg_videos,
+                                    "Videos",
+                                    &format_bytes(agg.videos_bytes),
+                                );
+                                render_storage_legend_chip(
+                                    ui,
+                                    p,
+                                    p.seg_audio,
+                                    "Music",
+                                    &format_bytes(agg.audio_bytes),
+                                );
+                                render_storage_legend_chip(
+                                    ui,
+                                    p,
+                                    p.seg_photos,
+                                    "Photos",
+                                    &format_bytes(agg.photos_bytes),
+                                );
+                                render_storage_legend_chip(
+                                    ui,
+                                    p,
+                                    p.seg_docs,
+                                    "Docs/Archives",
+                                    &format_bytes(agg.docs_archives_bytes),
+                                );
+                                render_storage_legend_chip(
+                                    ui,
+                                    p,
+                                    p.seg_system,
+                                    "System/Other",
+                                    &format_bytes(agg.system_other_bytes),
+                                );
+                            });
                         });
                     });
 
-                    // KPI 2: Potential Cleanup
-                    ui.allocate_ui(Vec2::new(half_w, 96.0), |ui| {
+                    // RIGHT HERO CARD: Potential Cleanup Summary
+                    ui.allocate_ui(Vec2::new(clean_w, 152.0), |ui| {
                         frosted_card(ui, p, |ui| {
                             ui.set_width(ui.available_width());
-                            ui.spacing_mut().item_spacing.y = 4.0;
-                            let headline = if self.deep_report.is_some() {
-                                format_bytes(deep_reclaim)
-                            } else if self.scan.total_file_bytes > 0 {
-                                format_bytes(self.scan.total_file_bytes)
-                            } else {
-                                "0 B".to_string()
-                            };
-                            let sub_detail = if let Some(ref rep) = self.deep_report {
-                                format!(
-                                    "{} duplicates  •  {} junk  •  {} unsorted",
-                                    format_bytes(rep.duplicate_wasted_bytes),
-                                    format_bytes(rep.junk_bytes),
-                                    unsorted_items
-                                )
-                            } else {
-                                format!(
-                                    "{unsorted_items} unsorted in target folder • click Analyze Cleanup"
-                                )
-                            };
+                            ui.set_min_height(124.0);
 
                             ui.label(
+                                RichText::new(if self.deep_report.is_some() {
+                                    "POTENTIAL CLEANUP"
+                                } else {
+                                    "TARGET FOLDER PAYLOAD"
+                                })
+                                .font(semibold_font(10.5))
+                                .color(p.text_muted),
+                            );
+
+                            ui.add_space(6.0);
+                            let headline = if self.deep_report.is_some() {
+                                format_bytes(deep_reclaim)
+                            } else {
+                                format_bytes(self.scan.total_file_bytes)
+                            };
+                            ui.label(
                                 RichText::new(headline)
-                                    .font(bold_font(25.0))
+                                    .font(bold_font(28.0))
                                     .color(p.accent_text),
                             );
-                            ui.label(
-                                RichText::new(if self.deep_report.is_some() {
-                                    "Potential cleanup"
-                                } else {
-                                    "Unsorted target payload"
-                                })
-                                .font(semibold_font(12.5))
-                                .color(p.text_secondary),
-                            );
-                            ui.add(
-                                egui::Label::new(
-                                    RichText::new(sub_detail)
-                                        .font(mono_font(11.0))
-                                        .color(p.text_muted),
-                                )
-                                .truncate(),
-                            );
+
+                            ui.add_space(6.0);
+                            if let Some(ref rep) = self.deep_report {
+                                ui.spacing_mut().item_spacing.y = 3.0;
+                                ui.label(
+                                    RichText::new(format!(
+                                        "Duplicates: {} ({} groups)",
+                                        format_bytes(rep.duplicate_wasted_bytes),
+                                        rep.duplicate_groups.len()
+                                    ))
+                                    .font(mono_font(11.0))
+                                    .color(p.text_secondary),
+                                );
+                                ui.label(
+                                    RichText::new(format!(
+                                        "Temp & Junk: {} ({} files)",
+                                        format_bytes(rep.junk_bytes),
+                                        rep.junk_files.len()
+                                    ))
+                                    .font(mono_font(11.0))
+                                    .color(p.text_secondary),
+                                );
+                                ui.label(
+                                    RichText::new(format!(
+                                        "Empty dirs: {} • Unsorted: {unsorted_items}",
+                                        rep.empty_dirs.len()
+                                    ))
+                                    .font(mono_font(11.0))
+                                    .color(p.text_muted),
+                                );
+                            } else {
+                                ui.label(
+                                    RichText::new(format!(
+                                        "{unsorted_items} unsorted items in active folder"
+                                    ))
+                                    .font(regular_font(12.0))
+                                    .color(p.text_secondary),
+                                );
+                                ui.add_space(4.0);
+                                ui.label(
+                                    RichText::new(
+                                        "Click Analyze Cleanup to measure BLAKE3 duplicates & junk.",
+                                    )
+                                    .font(regular_font(11.0))
+                                    .color(p.text_muted),
+                                );
+                            }
                         });
                     });
                 });
 
                 ui.add_space(16.0);
 
-                // Storage Overview Section
-                ui.label(
-                    RichText::new("Storage overview")
-                        .font(semibold_font(14.0))
-                        .color(p.text_primary),
-                );
+                // ── PER-DRIVE iOS SEGMENTED STORAGE OVERVIEW ───────────────────
+                ui.horizontal(|ui| {
+                    ui.label(
+                        RichText::new("Storage overview")
+                            .font(semibold_font(14.5))
+                            .color(p.text_primary),
+                    );
+                    if drive_scanning {
+                        ui.add_space(6.0);
+                        ui.label(
+                            RichText::new(format!(
+                                "Live categorizing drives ({} files indexed)...",
+                                agg.scanned_files
+                            ))
+                            .font(mono_font(11.0))
+                            .color(p.accent_text),
+                        );
+                    }
+                });
                 ui.add_space(6.0);
 
                 frosted_card(ui, p, |ui| {
                     ui.set_width(ui.available_width());
-                    if self.drives.is_empty() {
+                    if drive_snaps.is_empty() {
                         ui.label(
                             RichText::new("Enumerating mounted Windows volumes...")
                                 .font(regular_font(12.5))
                                 .color(p.text_muted),
                         );
                     } else {
-                        ui.spacing_mut().item_spacing.y = 10.0;
-                        for (idx, d) in self.drives.iter().enumerate() {
+                        ui.spacing_mut().item_spacing.y = 12.0;
+                        for (idx, (d, snap)) in drive_snaps.iter().enumerate() {
                             if idx > 0 {
                                 let (sep, _) = ui.allocate_exact_size(
                                     Vec2::new(ui.available_width(), 1.0),
@@ -870,84 +1258,184 @@ impl BeeCleanerApp {
                                 ui.painter().rect_filled(sep, CornerRadius::ZERO, p.divider);
                             }
 
-                            ui.vertical(|ui| {
-                                ui.spacing_mut().item_spacing.y = 5.0;
-                                ui.horizontal(|ui| {
-                                    let (ic_rect, _) =
-                                        ui.allocate_exact_size(Vec2::splat(18.0), Sense::hover());
-                                    paint_fluent_icon(
-                                        ui.painter(),
-                                        ic_rect.center(),
-                                        16.0,
-                                        FluentIcon::Drive,
-                                        p.accent,
-                                    );
+                            ui.push_id(("drive_card", &d.letter), |ui| {
+                                ui.vertical(|ui| {
+                                    ui.spacing_mut().item_spacing.y = 6.0;
 
-                                    ui.label(
-                                        RichText::new(format!(
-                                            "{} Drive  •  {}",
-                                            d.letter, d.volume_name
-                                        ))
-                                        .font(semibold_font(13.0))
-                                        .color(p.text_primary),
-                                    );
+                                    // Drive Header Line
+                                    ui.horizontal(|ui| {
+                                        let (ic_rect, _) = ui.allocate_exact_size(
+                                            Vec2::splat(18.0),
+                                            Sense::hover(),
+                                        );
+                                        paint_fluent_icon(
+                                            ui.painter(),
+                                            ic_rect.center(),
+                                            16.0,
+                                            FluentIcon::Drive,
+                                            p.accent,
+                                        );
 
-                                    if !d.file_system.is_empty() {
-                                        Frame::new()
-                                            .fill(p.solid_fill)
-                                            .stroke(Stroke::new(1.0_f32, p.solid_border))
-                                            .corner_radius(CornerRadius::same(5))
-                                            .inner_margin(Margin::symmetric(6, 1))
-                                            .show(ui, |ui| {
-                                                ui.label(
-                                                    RichText::new(&d.file_system)
-                                                        .font(mono_font(10.0))
-                                                        .color(p.text_muted),
-                                                );
-                                            });
-                                    }
+                                        ui.label(
+                                            RichText::new(format!(
+                                                "{} Drive  •  {}",
+                                                d.letter, d.volume_name
+                                            ))
+                                            .font(semibold_font(13.0))
+                                            .color(p.text_primary),
+                                        );
 
-                                    ui.with_layout(
-                                        egui::Layout::right_to_left(egui::Align::Center),
-                                        |ui| {
+                                        if !d.file_system.is_empty() {
+                                            Frame::new()
+                                                .fill(p.solid_fill)
+                                                .stroke(Stroke::new(1.0_f32, p.solid_border))
+                                                .corner_radius(CornerRadius::same(5))
+                                                .inner_margin(Margin::symmetric(6, 1))
+                                                .show(ui, |ui| {
+                                                    ui.label(
+                                                        RichText::new(&d.file_system)
+                                                            .font(mono_font(10.0))
+                                                            .color(p.text_muted),
+                                                    );
+                                                });
+                                        }
+
+                                        if snap.is_scanning {
                                             ui.label(
-                                                RichText::new(format!("{}% used", d.used_percent()))
+                                                RichText::new("Scanning...")
+                                                    .font(mono_font(10.5))
+                                                    .color(p.accent_text),
+                                            );
+                                        } else if snap.is_complete && snap.scanned_files > 0 {
+                                            ui.label(
+                                                RichText::new(format!(
+                                                    "{} files",
+                                                    snap.scanned_files
+                                                ))
+                                                .font(mono_font(10.5))
+                                                    .color(p.text_muted),
+                                            );
+                                        }
+
+                                        ui.with_layout(
+                                            egui::Layout::right_to_left(egui::Align::Center),
+                                            |ui| {
+                                                if fluent_table_action_button(ui, p, "Open")
+                                                    .on_hover_text(format!(
+                                                        "Open {} in File Explorer",
+                                                        d.letter
+                                                    ))
+                                                    .clicked()
+                                                {
+                                                    reveal_in_explorer(&d.root);
+                                                }
+
+                                                if !snap.has_data && !snap.is_scanning {
+                                                    if fluent_table_action_button(ui, p, "Scan")
+                                                        .clicked()
+                                                    {
+                                                        single_drive_trigger = Some((
+                                                            d.letter.clone(),
+                                                            d.root.clone(),
+                                                        ));
+                                                    }
+                                                }
+
+                                                ui.add_space(4.0);
+                                                ui.label(
+                                                    RichText::new(format!(
+                                                        "{}%",
+                                                        d.used_percent()
+                                                    ))
                                                     .font(semibold_font(12.5))
                                                     .color(if d.used_percent() >= 90 {
                                                         p.danger
                                                     } else {
                                                         p.text_primary
                                                     }),
-                                            );
-                                            ui.add_space(8.0);
-                                            ui.label(
-                                                RichText::new(format!(
-                                                    "{} free of {}",
-                                                    format_bytes(d.free_bytes),
-                                                    format_bytes(d.total_bytes)
-                                                ))
-                                                .font(mono_font(11.5))
-                                                .color(p.text_muted),
-                                            );
-                                        },
-                                    );
-                                });
+                                                );
+                                                ui.add_space(6.0);
+                                                ui.label(
+                                                    RichText::new(format!(
+                                                        "{} used  •  {} free of {}",
+                                                        format_bytes(d.used_bytes()),
+                                                        format_bytes(d.free_bytes),
+                                                        format_bytes(d.total_bytes)
+                                                    ))
+                                                    .font(mono_font(11.0))
+                                                    .color(p.text_muted),
+                                                );
+                                            },
+                                        );
+                                    });
 
-                                let bar_col = if d.used_percent() >= 90 {
-                                    p.danger
-                                } else if d.used_percent() >= 78 {
-                                    p.warning
-                                } else {
-                                    p.accent
-                                };
-                                paint_fluent_meter(
-                                    ui,
-                                    p,
-                                    ("drive_meter", &d.letter),
-                                    d.used_fraction(),
-                                    6.0,
-                                    bar_col,
-                                );
+                                    // Per-Drive iOS Multi-Segment Progress Bar (11px rounded capsule)
+                                    let segs = [
+                                        StorageSegment {
+                                            color: p.seg_apps,
+                                            bytes: snap.apps_bytes,
+                                        },
+                                        StorageSegment {
+                                            color: p.seg_videos,
+                                            bytes: snap.videos_bytes,
+                                        },
+                                        StorageSegment {
+                                            color: p.seg_audio,
+                                            bytes: snap.audio_bytes,
+                                        },
+                                        StorageSegment {
+                                            color: p.seg_photos,
+                                            bytes: snap.photos_bytes,
+                                        },
+                                        StorageSegment {
+                                            color: p.seg_docs,
+                                            bytes: snap.docs_archives_bytes,
+                                        },
+                                        StorageSegment {
+                                            color: p.seg_system,
+                                            bytes: snap.system_other_bytes,
+                                        },
+                                    ];
+                                    paint_ios_segmented_bar(
+                                        ui,
+                                        p,
+                                        ("ios_drive_bar", &d.letter),
+                                        d.total_bytes,
+                                        &segs,
+                                        11.0,
+                                    );
+
+                                    // Per-Drive Category Breakdown Legend Chips
+                                    ui.horizontal_wrapped(|ui| {
+                                        ui.spacing_mut().item_spacing = Vec2::new(14.0, 3.0);
+                                        for (col, name, val) in [
+                                            (p.seg_apps, "Apps", snap.apps_bytes),
+                                            (p.seg_videos, "Videos", snap.videos_bytes),
+                                            (p.seg_audio, "Music", snap.audio_bytes),
+                                            (p.seg_photos, "Photos", snap.photos_bytes),
+                                            (p.seg_docs, "Docs/Archives", snap.docs_archives_bytes),
+                                            (
+                                                p.seg_system,
+                                                if snap.has_data {
+                                                    "System/Other"
+                                                } else {
+                                                    "Used (unscanned)"
+                                                },
+                                                snap.system_other_bytes,
+                                            ),
+                                        ] {
+                                            if val > 0 {
+                                                render_storage_legend_chip(
+                                                    ui,
+                                                    p,
+                                                    col,
+                                                    name,
+                                                    &format_bytes(val),
+                                                );
+                                            }
+                                        }
+                                    });
+                                });
                             });
                         }
                     }
@@ -955,10 +1443,10 @@ impl BeeCleanerApp {
 
                 ui.add_space(16.0);
 
-                // Quick Actions Grid (Matches conceptual direction + Sort Folder)
+                // ── QUICK ACTIONS GRID ─────────────────────────────────────────
                 ui.label(
                     RichText::new("Quick actions")
-                        .font(semibold_font(14.0))
+                        .font(semibold_font(14.5))
                         .color(p.text_primary),
                 );
                 ui.add_space(6.0);
@@ -1094,6 +1582,16 @@ impl BeeCleanerApp {
                     self.view = ActiveView::Sort;
                 }
             });
+
+        if trigger_all_drives {
+            self.trigger_all_drives_breakdown();
+        }
+        if stop_drives {
+            self.stop_drive_breakdown();
+        }
+        if let Some((letter, root)) = single_drive_trigger {
+            self.trigger_single_drive_breakdown(&letter, root);
+        }
     }
 
     // ── SHARED ACRYLIC TARGET FOLDER COMMAND BAR ───────────────────────────────
@@ -1277,38 +1775,27 @@ impl BeeCleanerApp {
 
         ui.add_space(10.0);
 
-        // Layer 4: Solid Surface Virtualized Compact Table
         let avail_h = ui.available_height().max(120.0);
         solid_table_frame(ui, p, |ui| {
             ui.set_min_height(avail_h);
-            render_compact_table_header(
-                ui,
-                p,
-                &[
-                    (92.0, "SIZE / TYPE"),
-                    (230.0, "ITEM"),
-                    (0.0, "DESTINATION"),
-                ],
-            );
+            render_aligned_table_header(ui, p, "SIZE / TYPE", "ITEM  →  DESTINATION", false);
 
-            let body_h = (avail_h - 32.0).max(80.0);
-            let row_h = 26.0;
+            let body_h = (avail_h - 34.0).max(80.0);
 
             if !self.log.is_empty() {
                 let total = self.log.len();
                 egui::ScrollArea::vertical()
                     .max_height(body_h)
                     .auto_shrink([false; 2])
-                    .show_rows(ui, row_h, total, |ui, range| {
+                    .show_rows(ui, TABLE_ROW_HEIGHT, total, |ui, range| {
                         ui.spacing_mut().item_spacing.y = 0.0;
                         for i in range {
                             let entry = &self.log[i];
                             let col = if entry.is_error { p.danger } else { p.success };
-                            render_virtual_3col_row(
+                            render_virtual_aligned_row(
                                 ui,
                                 p,
                                 i,
-                                row_h,
                                 entry.tag,
                                 col,
                                 &entry.source,
@@ -1318,22 +1805,19 @@ impl BeeCleanerApp {
                         }
                     });
             } else if self.scan.moves.is_empty() {
-                ui.allocate_ui(Vec2::new(ui.available_width(), body_h), |ui| {
-                    ui.centered_and_justified(|ui| {
-                        ui.label(
-                            RichText::new("Everything in this folder is cleanly organized.")
-                                .font(regular_font(13.0))
-                                .color(p.text_muted),
-                        );
-                    });
-                });
+                render_empty_table_state(
+                    ui,
+                    p,
+                    body_h,
+                    "Everything in this folder is cleanly organized.",
+                );
             } else {
                 let total = self.scan.moves.len();
                 let root = self.target_dir.clone();
                 egui::ScrollArea::vertical()
                     .max_height(body_h)
                     .auto_shrink([false; 2])
-                    .show_rows(ui, row_h, total, |ui, range| {
+                    .show_rows(ui, TABLE_ROW_HEIGHT, total, |ui, range| {
                         ui.spacing_mut().item_spacing.y = 0.0;
                         for i in range {
                             let item = &self.scan.moves[i];
@@ -1352,16 +1836,15 @@ impl BeeCleanerApp {
                             } else {
                                 format_bytes(item.size_bytes)
                             };
-                            render_virtual_3col_row(
+                            render_virtual_aligned_row(
                                 ui,
                                 p,
                                 i,
-                                row_h,
                                 &tag,
                                 p.accent_text,
                                 name,
                                 &rel,
-                                None,
+                                Some((&item.from, "Show")),
                             );
                         }
                     });
@@ -1379,7 +1862,11 @@ impl BeeCleanerApp {
                 if primary_fluent_cta(
                     ui,
                     p,
-                    if busy { "Analyzing..." } else { "Recalculate Sizes" },
+                    if busy {
+                        "Analyzing..."
+                    } else {
+                        "Recalculate Sizes"
+                    },
                     Vec2::new(142.0, 32.0),
                     !busy,
                 )
@@ -1460,82 +1947,82 @@ impl BeeCleanerApp {
                         .auto_shrink([false; 2])
                         .show(ui, |ui| {
                             ui.spacing_mut().item_spacing.y = 6.0;
-                            for stat in items {
-                                let pct = (stat.bytes as f64 / denom_bytes as f64 * 100.0) as f32;
-                                Frame::new()
-                                    .fill(p.table_bg)
-                                    .stroke(Stroke::new(1.0_f32, p.table_border))
-                                    .corner_radius(CornerRadius::same(9))
-                                    .inner_margin(Margin::symmetric(12, 8))
-                                    .show(ui, |ui| {
-                                        ui.horizontal(|ui| {
-                                            ui.label(
-                                                RichText::new(&stat.category)
-                                                    .font(semibold_font(13.0))
-                                                    .color(p.text_primary),
-                                            );
-                                            if stat.is_sorted_category {
-                                                Frame::new()
-                                                    .fill(p.accent_subtle_fill)
-                                                    .corner_radius(CornerRadius::same(4))
-                                                    .inner_margin(Margin::symmetric(5, 1))
-                                                    .show(ui, |ui| {
+                            for (idx, stat) in items.iter().enumerate() {
+                                ui.push_id(("sz_row", idx), |ui| {
+                                    let pct =
+                                        (stat.bytes as f64 / denom_bytes as f64 * 100.0) as f32;
+                                    Frame::new()
+                                        .fill(p.table_bg)
+                                        .stroke(Stroke::new(1.0_f32, p.table_border))
+                                        .corner_radius(CornerRadius::same(9))
+                                        .inner_margin(Margin::symmetric(12, 8))
+                                        .show(ui, |ui| {
+                                            ui.horizontal(|ui| {
+                                                ui.label(
+                                                    RichText::new(&stat.category)
+                                                        .font(semibold_font(13.0))
+                                                        .color(p.text_primary),
+                                                );
+                                                if stat.is_sorted_category {
+                                                    Frame::new()
+                                                        .fill(p.accent_subtle_fill)
+                                                        .corner_radius(CornerRadius::same(4))
+                                                        .inner_margin(Margin::symmetric(5, 1))
+                                                        .show(ui, |ui| {
+                                                            ui.label(
+                                                                RichText::new("Category")
+                                                                    .font(semibold_font(10.0))
+                                                                    .color(p.accent_text),
+                                                            );
+                                                        });
+                                                }
+                                                ui.label(
+                                                    RichText::new(format!(
+                                                        "{} files  •  {:.1}%",
+                                                        stat.files, pct
+                                                    ))
+                                                    .font(mono_font(11.0))
+                                                    .color(p.text_muted),
+                                                );
+
+                                                ui.with_layout(
+                                                    egui::Layout::right_to_left(
+                                                        egui::Align::Center,
+                                                    ),
+                                                    |ui| {
+                                                        if fluent_table_action_button(ui, p, "Open")
+                                                            .clicked()
+                                                        {
+                                                            reveal_in_explorer(&stat.path);
+                                                        }
+                                                        ui.add_space(8.0);
                                                         ui.label(
-                                                            RichText::new("Category")
-                                                                .font(semibold_font(10.0))
+                                                            RichText::new(format_bytes(stat.bytes))
+                                                                .font(mono_font(12.5))
                                                                 .color(p.accent_text),
                                                         );
-                                                    });
-                                            }
-                                            ui.label(
-                                                RichText::new(format!(
-                                                    "{} files  •  {:.1}%",
-                                                    stat.files, pct
-                                                ))
-                                                .font(mono_font(11.0))
-                                                .color(p.text_muted),
-                                            );
+                                                    },
+                                                );
+                                            });
 
-                                            ui.with_layout(
-                                                egui::Layout::right_to_left(egui::Align::Center),
-                                                |ui| {
-                                                    if fluent_button(
-                                                        ui,
-                                                        p,
-                                                        "Open",
-                                                        Vec2::new(56.0, 26.0),
-                                                        true,
-                                                    )
-                                                    .clicked()
-                                                    {
-                                                        reveal_in_explorer(&stat.path);
-                                                    }
-                                                    ui.add_space(6.0);
-                                                    ui.label(
-                                                        RichText::new(format_bytes(stat.bytes))
-                                                            .font(mono_font(12.5))
-                                                            .color(p.accent_text),
-                                                    );
-                                                },
+                                            ui.add_space(4.0);
+                                            paint_fluent_meter(
+                                                ui,
+                                                p,
+                                                ("folder_sz", &stat.path),
+                                                (pct / 100.0).clamp(0.012, 1.0),
+                                                5.0,
+                                                p.accent,
                                             );
                                         });
-
-                                        ui.add_space(4.0);
-                                        paint_fluent_meter(
-                                            ui,
-                                            p,
-                                            ("folder_sz", &stat.path),
-                                            (pct / 100.0).clamp(0.012, 1.0),
-                                            5.0,
-                                            p.accent,
-                                        );
-                                    });
+                                });
                             }
 
-                            if self.sizes_scope == SizesScope::AllFolders && rep.loose_root_files > 0
+                            if self.sizes_scope == SizesScope::AllFolders
+                                && rep.loose_root_files > 0
                             {
-                                let pct =
-                                    (rep.loose_root_bytes as f64 / denom_bytes as f64 * 100.0) as f32;
+                                let pct = (rep.loose_root_bytes as f64 / denom_bytes as f64
+                                    * 100.0) as f32;
                                 Frame::new()
                                     .fill(p.table_bg)
                                     .stroke(Stroke::new(1.0_f32, p.table_border))
@@ -1731,18 +2218,16 @@ impl BeeCleanerApp {
             ui.set_min_height(avail_h);
 
             if let Some(ref rep) = self.deep_report {
-                let row_h = 26.0;
                 match self.clean_view {
                     CleanSubView::Duplicates => {
-                        render_compact_table_header(
+                        render_aligned_table_header(
                             ui,
                             p,
-                            &[
-                                (104.0, "SIZE / BLAKE3"),
-                                (0.0, "ORIGINAL & REDUNDANT COPIES"),
-                            ],
+                            "SIZE",
+                            "ORIGINAL & REDUNDANT COPIES (256-BIT BLAKE3)",
+                            true,
                         );
-                        let body_h = (avail_h - 32.0).max(80.0);
+                        let body_h = (avail_h - 34.0).max(80.0);
                         if rep.duplicate_groups.is_empty() {
                             render_empty_table_state(ui, p, body_h, "No duplicate files found.");
                         } else {
@@ -1750,69 +2235,113 @@ impl BeeCleanerApp {
                                 .max_height(body_h)
                                 .auto_shrink([false; 2])
                                 .show(ui, |ui| {
-                                    ui.spacing_mut().item_spacing.y = 4.0;
-                                    ui.add_space(4.0);
-                                    for g in &rep.duplicate_groups {
-                                        Frame::new()
-                                            .fill(p.table_row_alt)
-                                            .corner_radius(CornerRadius::same(6))
-                                            .inner_margin(Margin::symmetric(12, 6))
-                                            .show(ui, |ui| {
-                                                ui.set_width(ui.available_width());
-                                                ui.horizontal(|ui| {
-                                                    ui.label(
-                                                        RichText::new(format!(
-                                                            "{} each  •  {} wasted",
-                                                            format_bytes(g.size_bytes),
-                                                            format_bytes(g.wasted_bytes())
-                                                        ))
-                                                        .font(semibold_font(11.5))
-                                                        .color(p.accent_text),
-                                                    );
-                                                    ui.label(
-                                                        RichText::new(format!(
-                                                            "blake3:{}",
-                                                            g.blake3_short
-                                                        ))
-                                                        .font(mono_font(10.5))
-                                                        .color(p.text_muted),
-                                                    );
-                                                });
-                                                ui.label(
-                                                    RichText::new(format!(
-                                                        "KEEP   {}",
-                                                        g.original.display()
-                                                    ))
-                                                    .font(mono_font(11.5))
-                                                    .color(p.success),
-                                                );
-                                                for dup in &g.duplicates {
+                                    ui.spacing_mut().item_spacing.y = 6.0;
+                                    ui.add_space(6.0);
+                                    for (g_idx, g) in rep.duplicate_groups.iter().enumerate() {
+                                        ui.push_id(("dup_grp", g_idx), |ui| {
+                                            Frame::new()
+                                                .fill(p.table_row_alt)
+                                                .corner_radius(CornerRadius::same(7))
+                                                .inner_margin(Margin::symmetric(14, 8))
+                                                .show(ui, |ui| {
+                                                    ui.set_width(ui.available_width());
                                                     ui.horizontal(|ui| {
-                                                        ui.add(
-                                                            egui::Label::new(
-                                                                RichText::new(format!(
-                                                                    "COPY   {}",
-                                                                    dup.display()
-                                                                ))
-                                                                .font(mono_font(11.5))
-                                                                .color(p.text_secondary),
-                                                            )
-                                                            .truncate(),
+                                                        ui.label(
+                                                            RichText::new(format!(
+                                                                "{} each  •  {} wasted",
+                                                                format_bytes(g.size_bytes),
+                                                                format_bytes(g.wasted_bytes())
+                                                            ))
+                                                            .font(semibold_font(11.5))
+                                                            .color(p.accent_text),
+                                                        );
+                                                        ui.label(
+                                                            RichText::new(format!(
+                                                                "blake3:{}",
+                                                                g.blake3_short
+                                                            ))
+                                                            .font(mono_font(10.5))
+                                                            .color(p.text_muted),
+                                                        );
+                                                        ui.with_layout(
+                                                            egui::Layout::right_to_left(
+                                                                egui::Align::Center,
+                                                            ),
+                                                            |ui| {
+                                                                if fluent_table_action_button(
+                                                                    ui, p, "Show",
+                                                                )
+                                                                .clicked()
+                                                                {
+                                                                    reveal_in_explorer(&g.original);
+                                                                }
+                                                            },
                                                         );
                                                     });
-                                                }
-                                            });
+                                                    ui.label(
+                                                        RichText::new(format!(
+                                                            "KEEP   {}",
+                                                            g.original.display()
+                                                        ))
+                                                        .font(mono_font(11.5))
+                                                        .color(p.success),
+                                                    );
+                                                    for (d_idx, dup) in
+                                                        g.duplicates.iter().enumerate()
+                                                    {
+                                                        ui.push_id(d_idx, |ui| {
+                                                            ui.horizontal(|ui| {
+                                                                let max_lbl = (ui.available_width()
+                                                                    - 68.0)
+                                                                    .max(80.0);
+                                                                ui.allocate_ui(
+                                                                    Vec2::new(max_lbl, 22.0),
+                                                                    |ui| {
+                                                                        ui.add(
+                                                                            egui::Label::new(
+                                                                                RichText::new(
+                                                                                    format!(
+                                                                                        "COPY   {}",
+                                                                                        dup.display()
+                                                                                    ),
+                                                                                )
+                                                                                .font(mono_font(
+                                                                                    11.5,
+                                                                                ))
+                                                                                .color(
+                                                                                    p.text_secondary,
+                                                                                ),
+                                                                            )
+                                                                            .truncate(),
+                                                                        );
+                                                                    },
+                                                                );
+                                                                ui.with_layout(
+                                                                    egui::Layout::right_to_left(
+                                                                        egui::Align::Center,
+                                                                    ),
+                                                                    |ui| {
+                                                                        if fluent_table_action_button(
+                                                                            ui, p, "Show",
+                                                                        )
+                                                                        .clicked()
+                                                                        {
+                                                                            reveal_in_explorer(dup);
+                                                                        }
+                                                                    },
+                                                                );
+                                                            });
+                                                        });
+                                                    }
+                                                });
+                                        });
                                     }
                                 });
                         }
                     }
                     CleanSubView::Junk => {
-                        render_compact_table_header(
-                            ui,
-                            p,
-                            &[(96.0, "SIZE"), (0.0, "TEMP / JUNK FILE PATH")],
-                        );
-                        let body_h = (avail_h - 32.0).max(80.0);
+                        render_aligned_table_header(ui, p, "SIZE", "TEMP / JUNK FILE PATH", true);
+                        let body_h = (avail_h - 34.0).max(80.0);
                         if rep.junk_files.is_empty() {
                             render_empty_table_state(
                                 ui,
@@ -1825,17 +2354,16 @@ impl BeeCleanerApp {
                             egui::ScrollArea::vertical()
                                 .max_height(body_h)
                                 .auto_shrink([false; 2])
-                                .show_rows(ui, row_h, total, |ui, range| {
+                                .show_rows(ui, TABLE_ROW_HEIGHT, total, |ui, range| {
                                     ui.spacing_mut().item_spacing.y = 0.0;
                                     for i in range {
                                         let item = &rep.junk_files[i];
                                         let sz = format_bytes(item.size_bytes);
                                         let p_str = item.path.display().to_string();
-                                        render_virtual_3col_row(
+                                        render_virtual_aligned_row(
                                             ui,
                                             p,
                                             i,
-                                            row_h,
                                             &sz,
                                             p.accent_text,
                                             &p_str,
@@ -1847,12 +2375,14 @@ impl BeeCleanerApp {
                         }
                     }
                     CleanSubView::EmptyDirs => {
-                        render_compact_table_header(
+                        render_aligned_table_header(
                             ui,
                             p,
-                            &[(96.0, "STATE"), (0.0, "EMPTY DIRECTORY PATH")],
+                            "STATE",
+                            "EMPTY DIRECTORY PATH",
+                            true,
                         );
-                        let body_h = (avail_h - 32.0).max(80.0);
+                        let body_h = (avail_h - 34.0).max(80.0);
                         if rep.empty_dirs.is_empty() {
                             render_empty_table_state(ui, p, body_h, "No empty folders detected.");
                         } else {
@@ -1860,16 +2390,15 @@ impl BeeCleanerApp {
                             egui::ScrollArea::vertical()
                                 .max_height(body_h)
                                 .auto_shrink([false; 2])
-                                .show_rows(ui, row_h, total, |ui, range| {
+                                .show_rows(ui, TABLE_ROW_HEIGHT, total, |ui, range| {
                                     ui.spacing_mut().item_spacing.y = 0.0;
                                     for i in range {
                                         let dir = &rep.empty_dirs[i];
                                         let p_str = dir.display().to_string();
-                                        render_virtual_3col_row(
+                                        render_virtual_aligned_row(
                                             ui,
                                             p,
                                             i,
-                                            row_h,
                                             "EMPTY",
                                             p.text_muted,
                                             &p_str,
@@ -1881,12 +2410,14 @@ impl BeeCleanerApp {
                         }
                     }
                     CleanSubView::LargeFiles => {
-                        render_compact_table_header(
+                        render_aligned_table_header(
                             ui,
                             p,
-                            &[(96.0, "SIZE"), (0.0, "LARGEST FILES IN FOLDER")],
+                            "SIZE",
+                            "LARGEST FILES IN FOLDER",
+                            true,
                         );
-                        let body_h = (avail_h - 32.0).max(80.0);
+                        let body_h = (avail_h - 34.0).max(80.0);
                         if rep.largest_files.is_empty() {
                             render_empty_table_state(ui, p, body_h, "Folder contains no files.");
                         } else {
@@ -1894,17 +2425,16 @@ impl BeeCleanerApp {
                             egui::ScrollArea::vertical()
                                 .max_height(body_h)
                                 .auto_shrink([false; 2])
-                                .show_rows(ui, row_h, total, |ui, range| {
+                                .show_rows(ui, TABLE_ROW_HEIGHT, total, |ui, range| {
                                     ui.spacing_mut().item_spacing.y = 0.0;
                                     for i in range {
                                         let f = &rep.largest_files[i];
                                         let sz = format_bytes(f.size_bytes);
                                         let p_str = f.path.display().to_string();
-                                        render_virtual_3col_row(
+                                        render_virtual_aligned_row(
                                             ui,
                                             p,
                                             i,
-                                            row_h,
                                             &sz,
                                             p.accent_text,
                                             &p_str,
@@ -2063,15 +2593,16 @@ impl BeeCleanerApp {
 
             if let Some(ref rep) = self.video_report {
                 let needle = self.video_filter.trim().to_ascii_lowercase();
-                let row_h = 27.0;
-                let body_h = (avail_h - 32.0).max(80.0);
+                let body_h = (avail_h - 34.0).max(80.0);
 
                 match self.video_view {
                     VideoSubView::Hotspots => {
-                        render_compact_table_header(
+                        render_aligned_table_header(
                             ui,
                             p,
-                            &[(98.0, "TOTAL SIZE"), (0.0, "VIDEO DIRECTORY HOTSPOT")],
+                            "TOTAL SIZE",
+                            "VIDEO DIRECTORY HOTSPOT",
+                            true,
                         );
                         let filtered: Vec<_> = rep
                             .hotspots
@@ -2090,7 +2621,7 @@ impl BeeCleanerApp {
                         egui::ScrollArea::vertical()
                             .max_height(body_h)
                             .auto_shrink([false; 2])
-                            .show_rows(ui, row_h, total, |ui, range| {
+                            .show_rows(ui, TABLE_ROW_HEIGHT, total, |ui, range| {
                                 ui.spacing_mut().item_spacing.y = 0.0;
                                 for i in range {
                                     let spot = filtered[i];
@@ -2101,11 +2632,10 @@ impl BeeCleanerApp {
                                         spot.video_count,
                                         spot.folder.display()
                                     );
-                                    render_virtual_3col_row(
+                                    render_virtual_aligned_row(
                                         ui,
                                         p,
                                         i,
-                                        row_h,
                                         &sz,
                                         p.accent_text,
                                         &label,
@@ -2116,10 +2646,12 @@ impl BeeCleanerApp {
                             });
                     }
                     VideoSubView::Files => {
-                        render_compact_table_header(
+                        render_aligned_table_header(
                             ui,
                             p,
-                            &[(98.0, "FILE SIZE"), (0.0, "VIDEO FILE PATH")],
+                            "FILE SIZE",
+                            "VIDEO FILE PATH",
+                            true,
                         );
                         let filtered: Vec<_> = rep
                             .videos
@@ -2138,18 +2670,16 @@ impl BeeCleanerApp {
                         egui::ScrollArea::vertical()
                             .max_height(body_h)
                             .auto_shrink([false; 2])
-                            .show_rows(ui, row_h, total, |ui, range| {
+                            .show_rows(ui, TABLE_ROW_HEIGHT, total, |ui, range| {
                                 ui.spacing_mut().item_spacing.y = 0.0;
                                 for i in range {
                                     let v = filtered[i];
                                     let sz = format_bytes(v.size_bytes);
-                                    let label =
-                                        format!("[{}]  {}", v.drive, v.path.display());
-                                    render_virtual_3col_row(
+                                    let label = format!("[{}]  {}", v.drive, v.path.display());
+                                    render_virtual_aligned_row(
                                         ui,
                                         p,
                                         i,
-                                        row_h,
                                         &sz,
                                         p.accent_text,
                                         &label,
@@ -2170,50 +2700,416 @@ impl BeeCleanerApp {
             }
         });
     }
+
+    // ── VIEW 6: WINDOWS 11 FLUENT SETTINGS CONFIGURATION ───────────────────────
+
+    fn render_settings_view(&mut self, ui: &mut egui::Ui, p: &FluentPalette) {
+        egui::ScrollArea::vertical()
+            .auto_shrink([false; 2])
+            .show(ui, |ui| {
+                ui.vertical(|ui| {
+                    ui.spacing_mut().item_spacing.y = 1.0;
+                    ui.label(
+                        RichText::new("Settings")
+                            .font(bold_font(22.0))
+                            .color(p.text_primary),
+                    );
+                    ui.label(
+                        RichText::new("APPEARANCE, TARGET FOLDER & ENGINE CONFIGURATION")
+                            .font(semibold_font(10.5))
+                            .color(p.text_muted),
+                    );
+                });
+
+                ui.add_space(14.0);
+
+                // 1. Appearance & Material Theme
+                ui.label(
+                    RichText::new("Appearance")
+                        .font(semibold_font(14.0))
+                        .color(p.text_primary),
+                );
+                ui.add_space(6.0);
+                frosted_card(ui, p, |ui| {
+                    ui.set_width(ui.available_width());
+                    ui.horizontal(|ui| {
+                        ui.vertical(|ui| {
+                            ui.spacing_mut().item_spacing.y = 2.0;
+                            ui.label(
+                                RichText::new("Windows 11 Fluent Mica Material")
+                                    .font(semibold_font(13.0))
+                                    .color(p.text_primary),
+                            );
+                            ui.label(
+                                RichText::new(
+                                    "Switch between Dark Mica and Light Mica window backdrops",
+                                )
+                                .font(regular_font(12.0))
+                                .color(p.text_muted),
+                            );
+                        });
+
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if fluent_pill_tab(
+                                ui,
+                                p,
+                                "Light Mica",
+                                self.config.theme == GlassTheme::WhiteGlass,
+                            )
+                            .clicked()
+                            {
+                                self.config.theme = GlassTheme::WhiteGlass;
+                                let _ = self.config.save();
+                                self.applied_dwm_theme = None;
+                            }
+                            if fluent_pill_tab(
+                                ui,
+                                p,
+                                "Dark Mica",
+                                self.config.theme == GlassTheme::BlackGlass,
+                            )
+                            .clicked()
+                            {
+                                self.config.theme = GlassTheme::BlackGlass;
+                                let _ = self.config.save();
+                                self.applied_dwm_theme = None;
+                            }
+                        });
+                    });
+                });
+
+                ui.add_space(14.0);
+
+                // 2. Default Target Directory
+                ui.label(
+                    RichText::new("Default folder")
+                        .font(semibold_font(14.0))
+                        .color(p.text_primary),
+                );
+                ui.add_space(6.0);
+                frosted_card(ui, p, |ui| {
+                    ui.set_width(ui.available_width());
+                    ui.spacing_mut().item_spacing.y = 8.0;
+                    ui.label(
+                        RichText::new(if self.using_default_folder {
+                            "Pinned default folder (persisted in beecleaner.config.json)"
+                        } else {
+                            "Auto-pickup mode (uses the folder where BeeCleaner.exe is placed)"
+                        })
+                        .font(semibold_font(12.5))
+                        .color(p.text_primary),
+                    );
+
+                    Frame::new()
+                        .fill(p.table_bg)
+                        .stroke(Stroke::new(1.0_f32, p.solid_border))
+                        .corner_radius(CornerRadius::same(7))
+                        .inner_margin(Margin::symmetric(10, 7))
+                        .show(ui, |ui| {
+                            ui.set_width(ui.available_width());
+                            ui.add(
+                                egui::Label::new(
+                                    RichText::new(self.target_dir.display().to_string())
+                                        .font(mono_font(12.0))
+                                        .color(p.text_primary),
+                                )
+                                .truncate(),
+                            );
+                        });
+
+                    ui.horizontal(|ui| {
+                        if primary_fluent_cta(
+                            ui,
+                            p,
+                            "Choose Default Folder",
+                            Vec2::new(164.0, 31.0),
+                            true,
+                        )
+                        .clicked()
+                        {
+                            if let Some(folder) = rfd::FileDialog::new()
+                                .set_directory(&self.target_dir)
+                                .pick_folder()
+                            {
+                                self.config.default_folder = Some(folder.clone());
+                                let _ = self.config.save();
+                                self.set_target_directory(folder, true);
+                            }
+                        }
+
+                        if fluent_button(
+                            ui,
+                            p,
+                            "Reset to Auto (.exe folder)",
+                            Vec2::new(178.0, 31.0),
+                            self.using_default_folder,
+                        )
+                        .clicked()
+                        {
+                            self.config.default_folder = None;
+                            let _ = self.config.save();
+                            let (dir, is_def) = self.config.resolve_target_dir();
+                            self.set_target_directory(dir, is_def);
+                        }
+                    });
+                });
+
+                ui.add_space(14.0);
+
+                // 3. Sorting & Scanner Preferences
+                ui.label(
+                    RichText::new("Sorting & storage engine")
+                        .font(semibold_font(14.0))
+                        .color(p.text_primary),
+                );
+                ui.add_space(6.0);
+                frosted_card(ui, p, |ui| {
+                    ui.set_width(ui.available_width());
+                    ui.spacing_mut().item_spacing.y = 12.0;
+
+                    let mut save_needed = false;
+                    let mut rescan_sort = false;
+
+                    ui.horizontal(|ui| {
+                        ui.vertical(|ui| {
+                            ui.spacing_mut().item_spacing.y = 2.0;
+                            ui.label(
+                                RichText::new("Group files into extension subfolders")
+                                    .font(semibold_font(12.5))
+                                    .color(p.text_primary),
+                            );
+                            ui.label(
+                                RichText::new(
+                                    "Organize into Category\\ext\\ (e.g. Images\\png\\) instead of flat Category\\",
+                                )
+                                .font(regular_font(11.5))
+                                .color(p.text_muted),
+                            );
+                        });
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if fluent_toggle_switch(
+                                ui,
+                                p,
+                                &mut self.config.group_by_extension_subfolder,
+                                "",
+                            ) {
+                                save_needed = true;
+                                rescan_sort = true;
+                            }
+                        });
+                    });
+
+                    let (s1, _) = ui
+                        .allocate_exact_size(Vec2::new(ui.available_width(), 1.0), Sense::hover());
+                    ui.painter().rect_filled(s1, CornerRadius::ZERO, p.divider);
+
+                    ui.horizontal(|ui| {
+                        ui.vertical(|ui| {
+                            ui.spacing_mut().item_spacing.y = 2.0;
+                            ui.label(
+                                RichText::new("Organize loose subfolders")
+                                    .font(semibold_font(12.5))
+                                    .color(p.text_primary),
+                            );
+                            ui.label(
+                                RichText::new(
+                                    "Move non-category folders into matching parent categories or Folders\\",
+                                )
+                                .font(regular_font(11.5))
+                                .color(p.text_muted),
+                            );
+                        });
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if fluent_toggle_switch(
+                                ui,
+                                p,
+                                &mut self.config.organize_subfolders,
+                                "",
+                            ) {
+                                save_needed = true;
+                                rescan_sort = true;
+                            }
+                        });
+                    });
+
+                    let (s2, _) = ui
+                        .allocate_exact_size(Vec2::new(ui.available_width(), 1.0), Sense::hover());
+                    ui.painter().rect_filled(s2, CornerRadius::ZERO, p.divider);
+
+                    ui.horizontal(|ui| {
+                        ui.vertical(|ui| {
+                            ui.spacing_mut().item_spacing.y = 2.0;
+                            ui.label(
+                                RichText::new(
+                                    "Auto-analyze iOS drive category bars on startup",
+                                )
+                                .font(semibold_font(12.5))
+                                .color(p.text_primary),
+                            );
+                            ui.label(
+                                RichText::new(
+                                    "Compute Apps, Videos, Music, Photos & Docs segments across drives in the background",
+                                )
+                                .font(regular_font(11.5))
+                                .color(p.text_muted),
+                            );
+                        });
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if fluent_toggle_switch(
+                                ui,
+                                p,
+                                &mut self.config.auto_analyze_drives,
+                                "",
+                            ) {
+                                save_needed = true;
+                                if self.config.auto_analyze_drives {
+                                    self.trigger_all_drives_breakdown();
+                                }
+                            }
+                        });
+                    });
+
+                    let (s3, _) = ui
+                        .allocate_exact_size(Vec2::new(ui.available_width(), 1.0), Sense::hover());
+                    ui.painter().rect_filled(s3, CornerRadius::ZERO, p.divider);
+
+                    ui.horizontal(|ui| {
+                        ui.vertical(|ui| {
+                            ui.spacing_mut().item_spacing.y = 2.0;
+                            ui.label(
+                                RichText::new("Skip Windows system directories")
+                                    .font(semibold_font(12.5))
+                                    .color(p.text_primary),
+                            );
+                            ui.label(
+                                RichText::new(
+                                    "Skip $Recycle.Bin, System Volume Information, WinSxS & Recovery during drive scans",
+                                )
+                                .font(regular_font(11.5))
+                                .color(p.text_muted),
+                            );
+                        });
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if fluent_toggle_switch(ui, p, &mut self.config.skip_system_dirs, "") {
+                                save_needed = true;
+                            }
+                        });
+                    });
+
+                    if save_needed {
+                        let _ = self.config.save();
+                    }
+                    if rescan_sort {
+                        self.trigger_sort_scan(true);
+                    }
+                });
+
+                ui.add_space(14.0);
+
+                // 4. Engine Diagnostics Footer Card
+                frosted_card(ui, p, |ui| {
+                    ui.set_width(ui.available_width());
+                    ui.horizontal(|ui| {
+                        ui.vertical(|ui| {
+                            ui.spacing_mut().item_spacing.y = 2.0;
+                            ui.label(
+                                RichText::new(format!(
+                                    "BeeCleaner v{}  •  {} Parallel Worker Threads",
+                                    env!("CARGO_PKG_VERSION"),
+                                    worker_pool_size()
+                                ))
+                                .font(semibold_font(12.5))
+                                .color(p.text_primary),
+                            );
+                            ui.label(
+                                RichText::new(
+                                    "Win32 FindFirstFileExW (LARGE_FETCH, zero-alloc UTF-16) • 256-bit BLAKE3 • SHOpenFolderAndSelectItems",
+                                )
+                                .font(mono_font(11.0))
+                                .color(p.text_muted),
+                            );
+                        });
+
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if fluent_button(
+                                ui,
+                                p,
+                                "Open Config Folder",
+                                Vec2::new(136.0, 29.0),
+                                true,
+                            )
+                            .clicked()
+                            {
+                                reveal_in_explorer(&AppConfig::exe_dir());
+                            }
+                        });
+                    });
+                });
+            });
+    }
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
-// COMPACT SOLID-SURFACE TABLE PRIMITIVES (O(visible_rows) Virtualized Layout)
+// PIXEL-ALIGNED COMPACT SOLID-SURFACE TABLE PRIMITIVES (34px Rows, Zero Overlap)
 // ─────────────────────────────────────────────────────────────────────────────
 
-fn render_compact_table_header(
+fn render_aligned_table_header(
     ui: &mut egui::Ui,
     p: &FluentPalette,
-    columns: &[(f32, &'static str)],
+    col1_title: &'static str,
+    col2_title: &'static str,
+    has_action_col: bool,
 ) {
-    Frame::new()
-        .fill(p.table_header_bg)
-        .corner_radius(CornerRadius {
+    let header_h = 33.0;
+    let total_w = ui.available_width();
+    let (rect, _) = ui.allocate_exact_size(Vec2::new(total_w, header_h), Sense::hover());
+
+    ui.painter().rect_filled(
+        rect,
+        CornerRadius {
             nw: 10,
             ne: 10,
             sw: 0,
             se: 0,
-        })
-        .inner_margin(Margin::symmetric(12, 7))
-        .show(ui, |ui| {
-            ui.set_width(ui.available_width());
-            ui.horizontal(|ui| {
-                for &(w, title) in columns {
-                    if w > 0.0 {
-                        ui.allocate_ui(Vec2::new(w, 16.0), |ui| {
-                            ui.label(
-                                RichText::new(title)
-                                    .font(semibold_font(10.5))
-                                    .color(p.text_muted),
-                            );
-                        });
-                    } else {
-                        ui.label(
-                            RichText::new(title)
-                                .font(semibold_font(10.5))
-                                .color(p.text_muted),
-                        );
-                    }
-                }
-            });
-        });
+        },
+        p.table_header_bg,
+    );
 
-    let (sep, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 1.0), Sense::hover());
+    let inner = rect.shrink2(Vec2::new(14.0, 0.0));
+    let cy = inner.center().y;
+
+    // Column 1: Right-aligned on exact same vertical axis as row sizes
+    let col1_right = inner.left() + TABLE_COL_TAG_W;
+    ui.painter().text(
+        egui::Pos2::new(col1_right, cy),
+        egui::Align2::RIGHT_CENTER,
+        col1_title,
+        semibold_font(10.5),
+        p.text_muted,
+    );
+
+    // Column 2: Left-aligned after fixed gutter
+    let col2_left = col1_right + TABLE_COL_GAP;
+    ui.painter().text(
+        egui::Pos2::new(col2_left, cy),
+        egui::Align2::LEFT_CENTER,
+        col2_title,
+        semibold_font(10.5),
+        p.text_muted,
+    );
+
+    // Column 3: Optional right-aligned ACTION header directly above 56×22 Show/Open pill
+    if has_action_col {
+        ui.painter().text(
+            egui::Pos2::new(inner.right(), cy),
+            egui::Align2::RIGHT_CENTER,
+            "ACTION",
+            semibold_font(10.5),
+            p.text_muted,
+        );
+    }
+
+    let (sep, _) = ui.allocate_exact_size(Vec2::new(total_w, 1.0), Sense::hover());
     ui.painter()
         .rect_filled(sep, CornerRadius::ZERO, p.table_border);
 }
@@ -2231,21 +3127,25 @@ fn render_empty_table_state(ui: &mut egui::Ui, p: &FluentPalette, height: f32, m
 }
 
 #[allow(clippy::too_many_arguments)]
-fn render_virtual_3col_row(
+fn render_virtual_aligned_row(
     ui: &mut egui::Ui,
     p: &FluentPalette,
     row_idx: usize,
-    row_height: f32,
     tag: &str,
     tag_color: Color32,
     primary: &str,
     secondary: &str,
     action: Option<(&std::path::Path, &'static str)>,
 ) {
-    let row_w = ui.available_width();
-    let (row_rect, row_resp) = ui.allocate_exact_size(Vec2::new(row_w, row_height), Sense::hover());
+    ui.push_id(("vrow", row_idx), |ui| {
+        let row_w = ui.available_width();
+        let (row_rect, row_resp) =
+            ui.allocate_exact_size(Vec2::new(row_w, TABLE_ROW_HEIGHT), Sense::hover());
 
-    if ui.is_rect_visible(row_rect) {
+        if !ui.is_rect_visible(row_rect) {
+            return;
+        }
+
         let bg = if row_resp.hovered() {
             p.table_row_hover
         } else if row_idx % 2 == 1 {
@@ -2258,38 +3158,53 @@ fn render_virtual_3col_row(
                 .rect_filled(row_rect, CornerRadius::ZERO, bg);
         }
 
-        let mut child = ui.new_child(
+        let inner = row_rect.shrink2(Vec2::new(14.0, 0.0));
+        let cy = inner.center().y;
+
+        // Column 1: Right-aligned Size / Tag
+        let col1_right = inner.left() + TABLE_COL_TAG_W;
+        ui.painter().text(
+            egui::Pos2::new(col1_right, cy),
+            egui::Align2::RIGHT_CENTER,
+            tag,
+            mono_font(11.5),
+            tag_color,
+        );
+
+        // Column 3 reserve (62px right-aligned slot for 56×22 action button)
+        let action_reserve = if action.is_some() {
+            TABLE_COL_ACTION_W + 12.0
+        } else {
+            0.0
+        };
+
+        let col2_left = col1_right + TABLE_COL_GAP;
+        let col2_right = (inner.right() - action_reserve).max(col2_left + 60.0);
+        let text_rect = egui::Rect::from_min_max(
+            egui::Pos2::new(col2_left, row_rect.top() + 4.0),
+            egui::Pos2::new(col2_right, row_rect.bottom() - 4.0),
+        );
+
+        let mut text_ui = ui.new_child(
             egui::UiBuilder::new()
-                .max_rect(row_rect.shrink2(Vec2::new(12.0, 2.0)))
+                .max_rect(text_rect)
                 .layout(egui::Layout::left_to_right(egui::Align::Center)),
         );
 
-        child.allocate_ui(Vec2::new(88.0, row_height - 4.0), |ui| {
-            ui.label(
-                RichText::new(format!("{tag:>9}"))
-                    .font(mono_font(11.0))
-                    .color(tag_color),
-            );
-        });
-
-        let right_reserve = if action.is_some() { 64.0 } else { 0.0 };
-        let text_avail = (child.available_width() - right_reserve).max(80.0);
-
         if secondary.is_empty() {
-            child.allocate_ui(Vec2::new(text_avail, row_height - 4.0), |ui| {
-                ui.add(
-                    egui::Label::new(
-                        RichText::new(primary)
-                            .font(mono_font(11.5))
-                            .color(p.text_primary),
-                    )
-                    .truncate(),
-                );
-            });
+            text_ui.add(
+                egui::Label::new(
+                    RichText::new(primary)
+                        .font(mono_font(11.5))
+                        .color(p.text_primary),
+                )
+                .truncate(),
+            );
         } else {
-            let col1_w = (text_avail * 0.42).min(230.0);
-            let col2_w = (text_avail - col1_w - 22.0).max(60.0);
-            child.allocate_ui(Vec2::new(col1_w, row_height - 4.0), |ui| {
+            let total_text_w = text_rect.width();
+            let p_w = (total_text_w * 0.44).min(240.0);
+            let s_w = (total_text_w - p_w - 24.0).max(60.0);
+            text_ui.allocate_ui(Vec2::new(p_w, 22.0), |ui| {
                 ui.add(
                     egui::Label::new(
                         RichText::new(primary)
@@ -2299,12 +3214,12 @@ fn render_virtual_3col_row(
                     .truncate(),
                 );
             });
-            child.label(
+            text_ui.label(
                 RichText::new("→")
                     .font(regular_font(11.5))
                     .color(p.text_muted),
             );
-            child.allocate_ui(Vec2::new(col2_w, row_height - 4.0), |ui| {
+            text_ui.allocate_ui(Vec2::new(s_w, 22.0), |ui| {
                 ui.add(
                     egui::Label::new(
                         RichText::new(secondary)
@@ -2316,12 +3231,20 @@ fn render_virtual_3col_row(
             });
         }
 
+        // Column 3: Vertically centered 56×22 action pill (6px top + 22px btn + 6px bottom = 34px)
         if let Some((path, btn_label)) = action {
-            child.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if fluent_button(ui, p, btn_label, Vec2::new(50.0, 21.0), true).clicked() {
-                    reveal_in_explorer(path);
-                }
-            });
+            let btn_rect = egui::Rect::from_center_size(
+                egui::Pos2::new(inner.right() - 28.0, cy),
+                Vec2::new(56.0, 22.0),
+            );
+            let mut btn_ui = ui.new_child(
+                egui::UiBuilder::new()
+                    .max_rect(btn_rect)
+                    .layout(egui::Layout::right_to_left(egui::Align::Center)),
+            );
+            if fluent_table_action_button(&mut btn_ui, p, btn_label).clicked() {
+                reveal_in_explorer(path);
+            }
         }
-    }
+    });
 }
